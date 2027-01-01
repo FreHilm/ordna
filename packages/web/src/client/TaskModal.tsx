@@ -261,11 +261,7 @@ export function TaskModal({
 	};
 
 	const quickToggleAc = async (id: string, checked: boolean): Promise<void> => {
-		const section = task.sections.find((s) => isAcceptance(s.heading));
-		if (!section) return;
-		const items = parseAcceptance(section.content).map((i) =>
-			i.id === id ? { ...i, checked } : i,
-		);
+		const items = viewAcceptance.map((i) => (i.id === id ? { ...i, checked } : i));
 		const nextSections = task.sections.map((s) =>
 			isAcceptance(s.heading) ? { ...s, content: serializeAcceptance(items) } : s,
 		);
