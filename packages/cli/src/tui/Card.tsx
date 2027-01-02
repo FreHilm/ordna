@@ -1,10 +1,16 @@
 import { extractAcceptanceCriteria, type Task } from "@frehilm/ordna-core";
 import { Box, Text } from "ink";
 import React, { useMemo } from "react";
+import type { RepoTag } from "./repos.js";
 import { tagColor, theme } from "./theme.js";
+
+// The repo tag is cut to this many cells: columns are narrow.
+const REPO_TAG_CELLS = 8;
 
 interface Props {
 	task: Task;
+	/** Set on a multi-repo board: names the task's repo before its id. */
+	repo?: RepoTag | undefined;
 	focused: boolean;
 	selected: boolean;
 	grabbed?: boolean;
@@ -19,7 +25,7 @@ function renderProgress(done: number, total: number): string {
 	return "█".repeat(filled) + "░".repeat(PROGRESS_BAR_CELLS - filled);
 }
 
-function CardImpl({ task, focused, selected, grabbed, width }: Props): React.JSX.Element {
+function CardImpl({ task, repo, focused, selected, grabbed, width }: Props): React.JSX.Element {
 	const isActive = selected && focused;
 	const marker = grabbed ? "⇄" : isActive ? "›" : " ";
 
@@ -38,6 +44,7 @@ function CardImpl({ task, focused, selected, grabbed, width }: Props): React.JSX
 		<Box width={width}>
 			<Text wrap="truncate-end">
 				<Text color={grabbed ? theme.grabMarker : theme.selectionMarker}>{marker} </Text>
+				{repo ? <Text color={repo.color}>{`${repo.name.slice(0, REPO_TAG_CELLS)} `}</Text> : null}
 				<Text color={idColor} bold={isActive || grabbed}>
 					{task.id}
 				</Text>
@@ -95,7 +102,8 @@ export const Card = React.memo(CardImpl, (prev, next) => {
 		prev.focused !== next.focused ||
 		prev.selected !== next.selected ||
 		prev.grabbed !== next.grabbed ||
-		prev.width !== next.width
+		prev.width !== next.width ||
+		prev.repo !== next.repo
 	) {
 		return false;
 	}

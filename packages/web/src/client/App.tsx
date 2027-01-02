@@ -9,7 +9,13 @@ import {
 	useSensors,
 } from "@dnd-kit/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AgentHookInfo, UiConfig, WireTask, WsEvent } from "../shared/types.js";
+import {
+	type AgentHookInfo,
+	type RepoInfo,
+	type WireTask,
+	type WsEvent,
+	taskUid,
+} from "../shared/types.js";
 import { Card } from "./Card.js";
 import { Cheatsheet } from "./Cheatsheet.js";
 import { Column, colorForStatus } from "./Column.js";
@@ -19,6 +25,7 @@ import { CreateModal } from "./CreateModal.js";
 import { TaskModal } from "./TaskModal.js";
 import { api } from "./api.js";
 import { Avatar, Icon } from "./icons.js";
+import { RepoBadge, mergeStatuses, repoBadges, repoHueStyle } from "./repos.js";
 
 type Theme = "dark" | "light";
 type View =
@@ -31,13 +38,14 @@ type PriorityFilter = "high" | "medium" | "low" | null;
 const ARCHIVED_STATUS = "archived";
 
 /**
- * Insert-or-replace a task by id. Create responses race with the
+ * Insert-or-replace a task by uid. Create responses race with the
  * watcher's WebSocket `added` event (whichever lands first), so every
  * path that adds a task to state must be idempotent — a blind append
  * briefly shows the same task twice until a reload.
  */
 function upsertTask(prev: WireTask[], task: WireTask): WireTask[] {
-	const next = prev.filter((t) => t.id !== task.id);
+	const uid = taskUid(task);
+	const next = prev.filter((t) => taskUid(t) !== uid);
 	next.push(task);
 	return next;
 }
@@ -64,8 +72,12 @@ function loadDensity(): Density {
 }
 
 export function App(): JSX.Element {
-	const [config, setConfig] = useState<UiConfig | null>(null);
+	// The folders this board is built from. One for a regular `ordna web`;
+	// several when started with a list of paths. `null` until loaded.
+	const [repos, setRepos] = useState<RepoInfo[] | null>(null);
 	const [tasks, setTasks] = useState<WireTask[]>([]);
+	// Repo keys the board is narrowed to; empty = all repos.
+	const [repoFilter, setRepoFilter] = useState<string[]>([]);
 	const [query, setQuery] = useState("");
 	const [toast, setToast] = useState<{ message: string; kind: "info" | "error" } | null>(null);
 	// One timer for the visible toast: replacing a toast cancels the old
@@ -78,6 +90,7 @@ export function App(): JSX.Element {
 		toastTimer.current = window.setTimeout(() => setToast(null), kind === "error" ? 20000 : 3000);
 	}, []);
 	const [showCreate, setShowCreate] = useState(false);
+	// These three hold board-wide task uids (`taskUid`), not bare ids.
 	const [activeId, setActiveId] = useState<string | null>(null);
 	const [openTaskId, setOpenTaskId] = useState<string | null>(null);
 	const [openInEdit, setOpenInEdit] = useState<boolean>(false);
@@ -114,9 +127,9 @@ export function App(): JSX.Element {
 
 	useEffect(() => {
 		void (async () => {
-			const [cfg, list] = await Promise.all([api.config(), api.list()]);
-			setConfig(cfg);
-			setTasks(list);
+			const board = await api.board();
+			setRepos(board.repos);
+			setTasks(board.tasks);
 		})();
 	}, []);
 
@@ -134,8 +147,10 @@ export function App(): JSX.Element {
 
 		const resync = async (): Promise<void> => {
 			try {
-				const list = await api.list();
-				if (!disposed) setTasks(list);
+				const board = await api.board();
+				if (disposed) return;
+				setRepos(board.repos);
+				setTasks(board.tasks);
 			} catch {
 				// Server unreachable right now — the reconnect loop keeps trying.
 			}
@@ -151,23 +166,33 @@ export function App(): JSX.Element {
 			};
 			ws.onmessage = (event) => {
 				const evt = JSON.parse(event.data) as WsEvent;
+				if (evt.type === "repos-changed") {
+					// A repo finished setup: its config and tasks are new to us.
+					void resync();
+					return;
+				}
+				// Ids are only unique within a repo, so match on repo + id.
+				const uid = (id: string): string => taskUid({ repo: evt.repo, id });
 				setTasks((prev) => {
-					if (evt.type === "removed") return prev.filter((t) => t.id !== evt.id);
+					if (evt.type === "removed") {
+						const gone = uid(evt.id);
+						return prev.filter((t) => taskUid(t) !== gone);
+					}
 					if (evt.type === "renamed") {
 						// Drop the old-id entry and re-insert under newId.
-						const next = prev.filter((t) => t.id !== evt.oldId && t.id !== evt.newId);
+						const [from, to] = [uid(evt.oldId), uid(evt.newId)];
+						const next = prev.filter((t) => taskUid(t) !== from && taskUid(t) !== to);
 						next.push(evt.task);
 						return next;
 					}
-					const next = prev.filter((t) => t.id !== evt.task.id);
-					next.push(evt.task);
-					return next;
+					return upsertTask(prev, evt.task);
 				});
 				if (evt.type === "renamed") {
 					// If the user has the renamed task open, swap to its new id so
 					// the modal stays on the same content.
-					setOpenTaskId((cur) => (cur === evt.oldId ? evt.newId : cur));
-					setActiveId((cur) => (cur === evt.oldId ? evt.newId : cur));
+					const [from, to] = [uid(evt.oldId), uid(evt.newId)];
+					setOpenTaskId((cur) => (cur === from ? to : cur));
+					setActiveId((cur) => (cur === from ? to : cur));
 					showToast(`Renamed ${evt.oldId} → ${evt.newId}`);
 				}
 			};
@@ -211,7 +236,40 @@ export function App(): JSX.Element {
 		};
 	}, [showToast]);
 
-	const statuses = config?.statuses ?? ["todo", "doing", "done"];
+	const readyRepos = useMemo(() => (repos ?? []).filter((r) => r.ready), [repos]);
+	// Everything repo-related in the UI (badges, the Repos filter, the
+	// picker in the create dialog) only appears on a multi-repo board; a
+	// board over one folder looks and behaves as it always has.
+	const multi = (repos?.length ?? 0) > 1;
+	const badges = useMemo(() => (multi && repos ? repoBadges(repos) : null), [multi, repos]);
+	const repoNames = useMemo(
+		() => (multi && repos ? Object.fromEntries(repos.map((r) => [r.key, r.name])) : null),
+		[multi, repos],
+	);
+	const repoStatuses = useMemo(() => {
+		const out: Record<string, string[]> = {};
+		for (const r of readyRepos) out[r.key] = r.config?.statuses ?? [];
+		return out;
+	}, [readyRepos]);
+	const statuses = useMemo(() => {
+		const merged = mergeStatuses(readyRepos.map((r) => r.config?.statuses ?? []));
+		return merged.length > 0 ? merged : ["todo", "doing", "done"];
+	}, [readyRepos]);
+	const fetchRepos = useMemo(
+		() => readyRepos.filter((r) => r.config?.capabilities?.fetch),
+		[readyRepos],
+	);
+	const canFetch = fetchRepos.length > 0;
+	// Where a new task goes unless the dialog says otherwise: the repo the
+	// board is narrowed to, else the one last created in, else the first.
+	const defaultRepo = useMemo(() => {
+		const keys = readyRepos.map((r) => r.key);
+		const narrowed = repoFilter.filter((k) => keys.includes(k));
+		if (narrowed.length === 1) return narrowed[0] as string;
+		const last = window.localStorage.getItem("ordna-last-repo");
+		if (last && keys.includes(last)) return last;
+		return keys[0] ?? null;
+	}, [readyRepos, repoFilter]);
 
 	const toggleTheme = useCallback(() => {
 		setTheme((t) => (t === "dark" ? "light" : "dark"));
@@ -223,35 +281,47 @@ export function App(): JSX.Element {
 				setShowCreate(true);
 				return;
 			}
+			if (!defaultRepo) return;
 			try {
-				const t = await api.create({ title: "New task" });
+				const t = await api.create(defaultRepo, { title: "New task" });
 				setTasks((prev) => upsertTask(prev, t));
-				setOpenTaskId(t.id);
+				setOpenTaskId(taskUid(t));
 				setOpenInEdit(true);
 			} catch (e) {
 				showToast((e as Error).message, "error");
 			}
 		},
-		[showToast],
+		[showToast, defaultRepo],
 	);
 
 	const runFetch = useCallback(async () => {
 		if (isFetching) return;
 		setIsFetching(true);
 		try {
-			const result = await api.fetchRemote();
-			const refs = result.refsUpdated;
+			// Every repo that can fetch, at once; one failing doesn't stop the rest.
+			const started = Date.now();
+			const results = await Promise.allSettled(fetchRepos.map((r) => api.fetchRemote(r.key)));
+			const failed = results.flatMap((r, i) =>
+				r.status === "rejected"
+					? [`${fetchRepos[i]?.name}: ${(r.reason as Error).message}`]
+					: [],
+			);
+			if (failed.length > 0) {
+				showToast(failed.join("\n"), "error");
+				return;
+			}
+			const refs = results.reduce(
+				(n, r) => n + (r.status === "fulfilled" ? r.value.refsUpdated : 0),
+				0,
+			);
+			const ms = Date.now() - started;
 			const msg =
-				refs === 0
-					? `Up to date · ${result.durationMs}ms`
-					: `Fetched ${refs} ref${refs === 1 ? "" : "s"} · ${result.durationMs}ms`;
+				refs === 0 ? `Up to date · ${ms}ms` : `Fetched ${refs} ref${refs === 1 ? "" : "s"} · ${ms}ms`;
 			showToast(msg);
-		} catch (e) {
-			showToast((e as Error).message, "error");
 		} finally {
 			setIsFetching(false);
 		}
-	}, [isFetching, showToast]);
+	}, [isFetching, showToast, fetchRepos]);
 
 	// Detach the sidebar into a floating panel when the window is narrow.
 	// Crossing to <= 980px starts a 2s grace timer before folding (so a
@@ -323,7 +393,7 @@ export function App(): JSX.Element {
 			} else if (e.key === "?") {
 				e.preventDefault();
 				setCheatOpen((c) => !c);
-			} else if (e.key === "r" && config?.capabilities?.fetch) {
+			} else if (e.key === "r" && canFetch) {
 				e.preventDefault();
 				void runFetch();
 			} else if (e.key === "Escape") {
@@ -334,11 +404,12 @@ export function App(): JSX.Element {
 		};
 		window.addEventListener("keydown", onKey);
 		return () => window.removeEventListener("keydown", onKey);
-	}, [paletteOpen, cheatOpen, sidebarRevealed, toggleTheme, config?.capabilities?.fetch, runFetch]);
+	}, [paletteOpen, cheatOpen, sidebarRevealed, toggleTheme, canFetch, runFetch]);
 
 	const filtered = useMemo<WireTask[]>(() => {
 		const q = query.trim().toLowerCase();
 		return tasks.filter((t) => {
+			if (repoFilter.length > 0 && !repoFilter.includes(t.repo)) return false;
 			const isArchived = t.status === ARCHIVED_STATUS;
 			if (view.kind === "archived") {
 				if (!isArchived) return false;
@@ -356,7 +427,7 @@ export function App(): JSX.Element {
 				t.tags.some((tag) => tag.toLowerCase().includes(q))
 			);
 		});
-	}, [tasks, view, priorityFilter, assigneeFilter, query]);
+	}, [tasks, repoFilter, view, priorityFilter, assigneeFilter, query]);
 
 	const boardStatuses = view.kind === "archived" ? [ARCHIVED_STATUS] : statuses;
 	const groups = useMemo(() => groupBy(filtered, boardStatuses), [filtered, boardStatuses]);
@@ -394,42 +465,50 @@ export function App(): JSX.Element {
 		const over = event.over;
 		if (!over) return;
 		const targetStatus = String(over.id).replace(/^column:/, "");
-		const taskId = String(event.active.id);
-		const task = tasks.find((t) => t.id === taskId);
+		const uid = String(event.active.id);
+		const task = tasks.find((t) => taskUid(t) === uid);
 		if (!task || task.status === targetStatus) return;
+		// A column can exist only because another repo has that status.
+		if (!(repoStatuses[task.repo] ?? []).includes(targetStatus)) return;
 
 		const previous = tasks;
-		setTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, status: targetStatus } : t)));
+		setTasks((prev) => prev.map((t) => (taskUid(t) === uid ? { ...t, status: targetStatus } : t)));
 		try {
-			await api.move(taskId, targetStatus);
+			await api.move(task.repo, task.id, targetStatus);
 		} catch (error) {
 			setTasks(previous);
 			showToast((error as Error).message, "error");
 		}
 	};
 
-	const activeTask = activeId ? (tasks.find((t) => t.id === activeId) ?? null) : null;
+	const activeTask = activeId ? (tasks.find((t) => taskUid(t) === activeId) ?? null) : null;
+	// While dragging: the statuses the dragged card's repo has.
+	const activeStatuses = activeTask ? (repoStatuses[activeTask.repo] ?? []) : null;
 
-	const agentHook: AgentHookInfo | null = config?.agentHook ?? null;
+	// The hook is one per server, so any ready repo's config carries it.
+	const agentHook: AgentHookInfo | null = readyRepos[0]?.config?.agentHook ?? null;
 
 	const handleAgent = useCallback(
-		async (id: string): Promise<void> => {
+		async (uid: string): Promise<void> => {
 			if (!agentHook?.enabled) return;
+			const task = tasks.find((t) => taskUid(t) === uid);
+			if (!task) return;
 			try {
-				await api.agent(id);
-				showToast(`Sent ${id} to ${agentHook.label}`);
+				await api.agent(task.repo, task.id);
+				showToast(`Sent ${task.id} to ${agentHook.label}`);
 			} catch (error) {
 				showToast((error as Error).message, "error");
 			}
 		},
-		[agentHook, showToast],
+		[agentHook, showToast, tasks],
 	);
 
-	const handleCreate = async (title: string): Promise<void> => {
+	const handleCreate = async (title: string, repo: string): Promise<void> => {
 		try {
-			const created = await api.create({ title });
+			const created = await api.create(repo, { title });
+			window.localStorage.setItem("ordna-last-repo", repo);
 			setTasks((prev) => upsertTask(prev, created));
-			showToast(`Created ${created.id}`);
+			showToast(`Created ${created.id}${repoNames ? ` in ${repoNames[repo] ?? repo}` : ""}`);
 		} catch (error) {
 			showToast((error as Error).message, "error");
 		}
@@ -438,12 +517,21 @@ export function App(): JSX.Element {
 
 	const activeTasks = useMemo(() => tasks.filter((t) => t.status !== ARCHIVED_STATUS), [tasks]);
 	const archivedCount = tasks.length - activeTasks.length;
+	const repoCounts = useMemo(() => {
+		const c: Record<string, number> = {};
+		for (const t of activeTasks) c[t.repo] = (c[t.repo] ?? 0) + 1;
+		return c;
+	}, [activeTasks]);
 	const statusCounts = useMemo(() => {
 		const c: Record<string, number> = {};
 		for (const s of statuses) c[s] = 0;
 		for (const t of activeTasks) c[t.status] = (c[t.status] ?? 0) + 1;
 		return c;
 	}, [activeTasks, statuses]);
+
+	const confirmDeleteTask = confirmDeleteId
+		? (tasks.find((t) => taskUid(t) === confirmDeleteId) ?? null)
+		: null;
 
 	const paletteActions: PaletteAction[] = [
 		{ id: "new", label: "New task", hint: "N", icon: "Plus", run: () => setShowCreate(true) },
@@ -482,10 +570,12 @@ export function App(): JSX.Element {
 					<span className="brand-logo">O</span>
 					<span>Ordna</span>
 				</div>
-				{config ? (
+				{repos ? (
 					<div className="crumbs">
 						<span className="sep">/</span>
-						<span className="active">{config.tasksDir}</span>
+						<span className="active">
+							{multi ? `${repos.length} repos` : (repos[0]?.config?.tasksDir ?? "")}
+						</span>
 					</div>
 				) : null}
 				<div className="topbar-spacer" />
@@ -523,7 +613,7 @@ export function App(): JSX.Element {
 				>
 					{theme === "dark" ? <Icon.Sun /> : <Icon.Moon />}
 				</button>
-				{config?.capabilities?.fetch ? (
+				{canFetch ? (
 					<button
 						type="button"
 						className="btn-icon"
@@ -534,7 +624,12 @@ export function App(): JSX.Element {
 						<Icon.Refresh />
 					</button>
 				) : null}
-				<button type="button" className="btn btn-primary" onClick={() => setShowCreate(true)}>
+				<button
+					type="button"
+					className="btn btn-primary"
+					disabled={!defaultRepo}
+					onClick={() => setShowCreate(true)}
+				>
 					<Icon.Plus /> New task <span className="kbd">N</span>
 				</button>
 			</div>
@@ -570,6 +665,55 @@ export function App(): JSX.Element {
 						if (foldable) setSidebarRevealed(false);
 					}}
 				>
+					{multi && repos ? (
+						<>
+							<div className="side-head">Repos</div>
+							{repos.map((r) =>
+								r.ready ? (
+									<button
+										key={r.key}
+										type="button"
+										className={`side-item ${repoFilter.includes(r.key) ? "active" : ""}`}
+										title={r.path}
+										onClick={() =>
+											setRepoFilter((cur) =>
+												cur.includes(r.key) ? cur.filter((k) => k !== r.key) : [...cur, r.key],
+											)
+										}
+									>
+										<span
+											className="side-dot repo-dot"
+											style={repoHueStyle(badges?.[r.key]?.hue ?? 0)}
+										/>
+										<span className="side-label">{r.name}</span>
+										<span className="count">{repoCounts[r.key] ?? 0}</span>
+									</button>
+								) : r.needsSetup ? (
+									<a
+										key={r.key}
+										className="side-item"
+										href={`/repos/${encodeURIComponent(r.key)}/setup`}
+										title={`${r.path}\n${r.reason ?? ""}`}
+									>
+										<span className="side-dot repo-dot off" />
+										<span className="side-label">{r.name}</span>
+										<span className="count">set up →</span>
+									</a>
+								) : (
+									<div
+										key={r.key}
+										className="side-item disabled"
+										title={`${r.path}\n${r.reason ?? ""}`}
+									>
+										<span className="side-dot repo-dot off" />
+										<span className="side-label">{r.name}</span>
+										<span className="count">unavailable</span>
+									</div>
+								),
+							)}
+							<div className="side-divider" />
+						</>
+					) : null}
 					<div className="side-head">Views</div>
 					<button
 						type="button"
@@ -670,6 +814,23 @@ export function App(): JSX.Element {
 							· {filtered.length} visible · {activeTasks.length} total
 						</span>
 						<div className="subbar-spacer" />
+						{badges
+							? repoFilter.map((key) => {
+									const badge = badges[key];
+									if (!badge) return null;
+									return (
+										<button
+											key={key}
+											type="button"
+											className="pill active"
+											onClick={() => setRepoFilter((cur) => cur.filter((k) => k !== key))}
+										>
+											<RepoBadge repo={badge} />
+											<Icon.X />
+										</button>
+									);
+								})
+							: null}
 						{priorityFilter ? (
 							<button type="button" className="pill active" onClick={() => setPriorityFilter(null)}>
 								<span className={`prio-dot ${priorityFilter}`} /> {priorityFilter}
@@ -692,6 +853,8 @@ export function App(): JSX.Element {
 									status={status}
 									color={view.kind === "archived" ? "slate" : colorForStatus(status, idx)}
 									tasks={groups[status] ?? []}
+									repoBadges={badges}
+									dropDisabled={activeStatuses !== null && !activeStatuses.includes(status)}
 									compact={compact}
 									onSelect={(id) => {
 										setOpenTaskId(id);
@@ -708,24 +871,39 @@ export function App(): JSX.Element {
 							))}
 						</div>
 						<DragOverlay dropAnimation={null}>
-							{activeTask ? <Card task={activeTask} overlay compact={compact} /> : null}
+							{activeTask ? (
+								<Card
+									task={activeTask}
+									repo={badges?.[activeTask.repo]}
+									overlay
+									compact={compact}
+								/>
+							) : null}
 						</DragOverlay>
 					</DndContext>
 				</div>
 			</div>
 
-			{showCreate ? (
-				<CreateModal onSubmit={handleCreate} onCancel={() => setShowCreate(false)} />
+			{showCreate && defaultRepo ? (
+				<CreateModal
+					repos={readyRepos}
+					defaultRepo={defaultRepo}
+					onSubmit={handleCreate}
+					onCancel={() => setShowCreate(false)}
+				/>
 			) : null}
 
-			{openTaskId && config
+			{openTaskId
 				? (() => {
-						const open = tasks.find((t) => t.id === openTaskId);
-						if (!open) return null;
+						const open = tasks.find((t) => taskUid(t) === openTaskId);
+						// Statuses, attachments and the rest come from the task's own repo.
+						const config = open ? readyRepos.find((r) => r.key === open.repo)?.config : null;
+						if (!open || !config) return null;
 						return (
 							<TaskModal
 								task={open}
 								config={config}
+								repo={badges?.[open.repo]}
 								startInEdit={openInEdit}
 								canAttach={config.capabilities?.attach ?? false}
 								onClose={() => {
@@ -733,7 +911,9 @@ export function App(): JSX.Element {
 									setOpenInEdit(false);
 								}}
 								onSaved={(updated) => {
-									setTasks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+									setTasks((prev) =>
+										prev.map((t) => (taskUid(t) === taskUid(updated) ? updated : t)),
+									);
 								}}
 								onDelete={(id) => {
 									setOpenTaskId(null);
@@ -747,19 +927,22 @@ export function App(): JSX.Element {
 					})()
 				: null}
 
-			{confirmDeleteId ? (
+			{confirmDeleteTask ? (
 				<ConfirmDialog
 					title="Delete task?"
-					message={`This will remove ${confirmDeleteId} from disk. Make a commit first if you want to keep a record.`}
+					message={`This will remove ${confirmDeleteTask.id}${
+						repoNames ? ` (${repoNames[confirmDeleteTask.repo] ?? confirmDeleteTask.repo})` : ""
+					} from disk. Make a commit first if you want to keep a record.`}
 					confirmLabel="Delete"
 					danger
 					onCancel={() => setConfirmDeleteId(null)}
 					onConfirm={async () => {
-						const id = confirmDeleteId;
+						const { repo, id } = confirmDeleteTask;
+						const uid = taskUid(confirmDeleteTask);
 						setConfirmDeleteId(null);
 						try {
-							await api.remove(id);
-							setTasks((prev) => prev.filter((t) => t.id !== id));
+							await api.remove(repo, id);
+							setTasks((prev) => prev.filter((t) => taskUid(t) !== uid));
 							showToast(`Deleted ${id}`);
 						} catch (error) {
 							showToast((error as Error).message, "error");
@@ -771,6 +954,7 @@ export function App(): JSX.Element {
 			{paletteOpen ? (
 				<CommandPalette
 					tasks={tasks}
+					repoNames={repoNames}
 					actions={paletteActions}
 					onOpenTask={(id) => {
 						setOpenTaskId(id);

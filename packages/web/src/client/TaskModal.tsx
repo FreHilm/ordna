@@ -1,5 +1,5 @@
 import { type DragEvent as ReactDragEvent, useEffect, useMemo, useRef, useState } from "react";
-import type { AgentHookInfo, OrdnaConfig, WireTask } from "../shared/types.js";
+import { type AgentHookInfo, type OrdnaConfig, type WireTask, taskUid } from "../shared/types.js";
 import { AcceptanceList } from "./AcceptanceList.js";
 import { AcceptanceView } from "./AcceptanceView.js";
 import { ConfirmDialog } from "./ConfirmDialog.js";
@@ -12,10 +12,13 @@ import {
 } from "./acceptance.js";
 import { api } from "./api.js";
 import { Avatar, Icon, tagColor } from "./icons.js";
+import { RepoBadge, type RepoBadgeInfo } from "./repos.js";
 
 interface Props {
 	task: WireTask;
 	config: OrdnaConfig;
+	/** Set on a multi-repo board: shown beside the id. */
+	repo?: RepoBadgeInfo;
 	startInEdit?: boolean;
 	canAttach?: boolean;
 	onClose: () => void;
@@ -114,6 +117,7 @@ function isDirty(task: WireTask, draft: Draft): boolean {
 export function TaskModal({
 	task,
 	config,
+	repo,
 	startInEdit,
 	canAttach,
 	onClose,
@@ -176,7 +180,7 @@ export function TaskModal({
 			setEditing(true);
 			closeAfterEdit.current = true;
 		}
-	}, [startInEdit, task.id]);
+	}, [startInEdit, task.repo, task.id]);
 
 	const viewAcceptance = useMemo<AcceptanceItem[]>(() => {
 		const section = task.sections.find((s) => isAcceptance(s.heading));
@@ -187,7 +191,7 @@ export function TaskModal({
 		setSaving(true);
 		setError(null);
 		try {
-			const updated = await api.update(task.id, {
+			const updated = await api.update(task.repo, task.id, {
 				title: draft.title.trim(),
 				status: draft.status,
 				assignee: draft.assignee.trim() === "" ? null : draft.assignee.trim(),
@@ -218,7 +222,7 @@ export function TaskModal({
 			// Sequential so the attachments list (and id allocation) stays
 			// consistent — each upload reads the prior frontmatter.
 			for (const file of files) {
-				latest = await api.uploadAttachment(task.id, file);
+				latest = await api.uploadAttachment(task.repo, task.id, file);
 			}
 			if (latest) onSaved(latest);
 		} catch (e) {
@@ -253,7 +257,7 @@ export function TaskModal({
 	const removeAttachment = async (attId: string): Promise<void> => {
 		setError(null);
 		try {
-			const updated = await api.deleteAttachment(task.id, attId);
+			const updated = await api.deleteAttachment(task.repo, task.id, attId);
 			onSaved(updated);
 		} catch (e) {
 			setError((e as Error).message);
@@ -270,7 +274,7 @@ export function TaskModal({
 			isAcceptance(s.heading) ? { ...s, content: serializeAcceptance(items) } : s,
 		);
 		try {
-			const updated = await api.update(task.id, { sections: nextSections });
+			const updated = await api.update(task.repo, task.id, { sections: nextSections });
 			onSaved(updated);
 		} catch (e) {
 			setError((e as Error).message);
@@ -303,6 +307,7 @@ export function TaskModal({
 					</div>
 				) : null}
 				<div className="modal-head">
+					{repo ? <RepoBadge repo={repo} /> : null}
 					<span className="modal-id">{task.id}</span>
 					<span className="modal-sublabel">
 						in <strong>{task.status}</strong>
@@ -313,7 +318,7 @@ export function TaskModal({
 								type="button"
 								className="btn btn-agent"
 								title={`Send task to ${agentHook.label}`}
-								onClick={() => onAgent?.(task.id)}
+								onClick={() => onAgent?.(taskUid(task))}
 							>
 								{agentHook.label}
 							</button>
@@ -333,7 +338,7 @@ export function TaskModal({
 							type="button"
 							className="btn-icon btn-danger"
 							title="Delete"
-							onClick={() => onDelete(task.id)}
+							onClick={() => onDelete(taskUid(task))}
 						>
 							<Icon.Trash />
 						</button>
@@ -452,7 +457,7 @@ export function TaskModal({
 								{task.attachments.length > 0 ? (
 									<div className="attachments">
 										{task.attachments.map((att) => {
-											const url = api.attachmentUrl(task.id, att.id);
+											const url = api.attachmentUrl(task.repo, task.id, att.id);
 											const isImage = (att.type ?? "").startsWith("image/");
 											return (
 												<div key={att.id} className="attachment">

@@ -5,20 +5,30 @@ import {
 	createContext as createStoreContext,
 	ensureStorageConfig,
 	NeedsModeSelection,
+	openContextWithoutTrace,
+	repoKeys,
 	type StoreContext,
 	watchTasks,
 	writeStorageConfig,
 } from "@frehilm/ordna-core";
 import { existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import { type AgentHookConfig, loadAgentHook } from "./agent.js";
-import { type ApiState, buildApiRoutes } from "./routes.js";
-import { toWireTask, type WsEvent } from "../shared/types.js";
+import { type ApiState, buildApiRoutes, uiConfig } from "./routes.js";
+import { type RepoInfo, toWireTask, type WsEvent } from "../shared/types.js";
 
 export interface RunWebOptions {
+	/** The folder to serve. Defaults to `process.cwd()`. Ignored when `paths` is given. */
 	cwd?: string;
+	/**
+	 * Folders to build one board from. Each is its own Ordna project
+	 * (own config, storage and watcher); their tasks are shown together.
+	 * Relative paths resolve against `cwd`. One path behaves exactly like
+	 * `cwd`. Omit it to serve `cwd` alone.
+	 */
+	paths?: string[];
 	port?: number;
 	host?: string;
 	openBrowser?: boolean;
@@ -30,30 +40,46 @@ export interface RunWebOptions {
 	agentHook?: AgentHookConfig | null;
 }
 
+/** One served folder, as seen by the embedding process. */
+export interface RunWebRepo {
+	/** The `:repo` segment of `/api/repos/:repo/...` and the `repo` field on tasks and events. */
+	key: string;
+	name: string;
+	/** Absolute path of the folder. */
+	path: string;
+	/** Null until the repo has a storage mode (or if it failed to load). */
+	context: StoreContext | null;
+	needsSetup: boolean;
+}
+
 export interface RunWebHandle {
 	port: number;
 	close: () => Promise<void>;
 	/**
-	 * The active `StoreContext` once a storage mode has been chosen. `null`
-	 * while the server is in setup mode (no `.ordna/config.yaml` and
+	 * The first folder's `StoreContext` once a storage mode has been chosen.
+	 * `null` while that folder is in setup mode (no `.ordna/config.yaml` and
 	 * detection landed on "ask"). Flips to a real context in-place after
 	 * the user POSTs a mode to `/api/setup-mode` — no restart required.
 	 */
 	context: StoreContext | null;
-	/** True when the server is in setup mode (see `context` above). */
+	/** True when the first folder is in setup mode (see `context` above). */
 	needsSetup: boolean;
+	/** Every served folder, in the order given. A live view: reflects setup done later. */
+	repos: RunWebRepo[];
 }
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 type Client = { send: (data: string) => void };
 
-interface ServerState extends ApiState {
+interface RepoState extends ApiState {
+	name: string;
 	cwd: string;
 	unsubscribe: (() => Promise<void>) | null;
-	reason: string;
-	clients: Set<Client>;
-	broadcast: (event: WsEvent) => void;
+	/** Set while the repo waits for a storage mode to be picked. */
+	setupReason: string | null;
+	/** Set when the repo could not be loaded at all (multi-folder boards only). */
+	error: string | null;
 }
 
 function resolveClientDir(clientDir?: string): string | null {
@@ -68,50 +94,95 @@ function resolveClientDir(clientDir?: string): string | null {
 	return null;
 }
 
-function wireWatcher(state: ServerState): void {
-	if (!state.ctx || state.unsubscribe) return;
-	state.unsubscribe = watchTasks(state.ctx, (event) => {
+function wireWatcher(repo: RepoState, broadcast: (event: WsEvent) => void): void {
+	if (!repo.ctx || repo.unsubscribe) return;
+	const key = repo.key;
+	repo.unsubscribe = watchTasks(repo.ctx, (event) => {
 		if (event.type === "removed") {
 			const id =
 				event.filePath.split("/").pop()?.replace(/\.md$/, "") ??
 				event.filePath;
-			state.broadcast({ type: "removed", id });
+			broadcast({ type: "removed", repo: key, id });
 		} else if (event.type === "renamed") {
-			state.broadcast({
+			broadcast({
 				type: "renamed",
+				repo: key,
 				oldId: event.oldId,
 				newId: event.newId,
-				task: toWireTask(event.task),
+				task: toWireTask(event.task, key),
 			});
 		} else {
-			state.broadcast({ type: event.type, task: toWireTask(event.task) });
+			broadcast({ type: event.type, repo: key, task: toWireTask(event.task, key) });
 		}
 	});
+}
+
+function repoInfo(repo: RepoState): RepoInfo {
+	const ctx = repo.ctx;
+	return {
+		key: repo.key,
+		name: repo.name,
+		path: repo.cwd,
+		ready: ctx !== null,
+		needsSetup: ctx === null && repo.error === null,
+		reason: ctx !== null ? null : (repo.error ?? repo.setupReason),
+		config: ctx !== null ? uiConfig({ ...repo, ctx }) : null,
+	};
 }
 
 export async function runWeb(options: RunWebOptions = {}): Promise<RunWebHandle> {
 	const cwd = options.cwd ?? process.cwd();
 	const host = options.host ?? "127.0.0.1";
-
-	// Bootstrap context if config exists or detection lands on a confident
-	// mode. If detection lands on "ask", we still listen — the gate
-	// middleware serves the setup page until the user POSTs a mode.
-	let initialCtx: StoreContext | null = null;
-	let reason = "";
-	try {
-		await ensureStorageConfig(cwd);
-		initialCtx = createStoreContext(cwd);
-	} catch (err) {
-		if (err instanceof NeedsModeSelection) {
-			reason = err.reason;
-		} else {
-			throw err;
-		}
-	}
-
-	const port = options.port ?? initialCtx?.config.webPort ?? 7420;
+	const paths = [
+		...new Set((options.paths?.length ? options.paths : [cwd]).map((p) => resolve(cwd, p))),
+	];
+	// A board over several folders must not be held up by one of them:
+	// a folder that needs setup or fails to load is listed as not ready
+	// and the rest are served. A single folder keeps today's behaviour:
+	// the whole server shows the setup page, and load errors throw.
+	const multi = paths.length > 1;
 	const agentHook =
 		options.agentHook === null ? null : (options.agentHook ?? loadAgentHook());
+
+	const keys = repoKeys(paths);
+	const repos: RepoState[] = [];
+	for (const [i, path] of paths.entries()) {
+		const repo: RepoState = {
+			key: keys[i] as string,
+			name: basename(path) || path,
+			cwd: path,
+			ctx: null,
+			agentHook,
+			unsubscribe: null,
+			setupReason: null,
+			error: null,
+		};
+		// Bootstrap context if config exists or detection lands on a confident
+		// mode. If detection lands on "ask", we still listen — the repo is
+		// served a setup page until the user POSTs a mode.
+		try {
+			if (multi) {
+				// A shared board is only a view: it must not write into the folders.
+				repo.ctx = await openContextWithoutTrace(path);
+			} else {
+				await ensureStorageConfig(path);
+				repo.ctx = createStoreContext(path);
+			}
+		} catch (err) {
+			if (err instanceof NeedsModeSelection) {
+				repo.setupReason = err.reason;
+			} else if (multi) {
+				repo.error = (err as Error).message;
+			} else {
+				throw err;
+			}
+		}
+		repos.push(repo);
+	}
+	const first = repos[0] as RepoState;
+
+	const port =
+		options.port ?? repos.find((r) => r.ctx)?.ctx?.config.webPort ?? 7420;
 
 	const clients = new Set<Client>();
 	const broadcast = (event: WsEvent): void => {
@@ -125,36 +196,31 @@ export async function runWeb(options: RunWebOptions = {}): Promise<RunWebHandle>
 		}
 	};
 
-	const state: ServerState = {
-		cwd,
-		ctx: initialCtx,
-		agentHook,
-		unsubscribe: null,
-		reason,
-		clients,
-		broadcast,
-	};
-
-	if (state.ctx) wireWatcher(state);
+	for (const repo of repos) wireWatcher(repo, broadcast);
 
 	const app = new Hono();
 	const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
 
-	// Setup gate: when no ctx, short-circuit every request with the setup
-	// page (except the POST that writes the config). Once state.ctx flips
-	// to a real context, this gate falls through and the regular API /
-	// websocket / static routes take over.
-	app.use("*", async (c, next) => {
-		if (state.ctx !== null) return next();
-		const path = c.req.path;
-		if (c.req.method === "POST" && path === "/api/setup-mode") return next();
-		if (path === "/favicon.ico") return c.notFound();
-		return c.html(setupPage(state.reason));
-	});
+	// Setup gate, single folder only: when it has no ctx, short-circuit
+	// every request with the setup page (except the POST that writes the
+	// config). Once the ctx flips to a real context, this gate falls
+	// through and the regular API / websocket / static routes take over.
+	if (!multi) {
+		app.use("*", async (c, next) => {
+			if (first.ctx !== null) return next();
+			const path = c.req.path;
+			if (c.req.method === "POST" && path.endsWith("/setup-mode")) return next();
+			if (path === "/favicon.ico") return c.notFound();
+			return c.html(setupPage(first.setupReason ?? "", "/api/setup-mode"));
+		});
+	}
 
-	app.post("/api/setup-mode", async (c) => {
-		if (state.ctx !== null) {
+	const setupMode = async (c: Context, repo: RepoState): Promise<Response> => {
+		if (repo.ctx !== null) {
 			return c.text("Already configured.", 400);
+		}
+		if (repo.error !== null) {
+			return c.text(repo.error, 400);
 		}
 		const body = await c.req.parseBody();
 		const storage = body.storage;
@@ -165,13 +231,34 @@ export async function runWeb(options: RunWebOptions = {}): Promise<RunWebHandle>
 		) {
 			return c.text("Invalid storage mode", 400);
 		}
-		writeStorageConfig(state.cwd, storage);
-		state.ctx = createStoreContext(state.cwd);
-		wireWatcher(state);
+		writeStorageConfig(repo.cwd, storage);
+		repo.ctx = createStoreContext(repo.cwd);
+		repo.setupReason = null;
+		wireWatcher(repo, broadcast);
+		broadcast({ type: "repos-changed" });
 		return c.html(savedPage(storage));
-	});
+	};
 
-	app.route("/api", buildApiRoutes(state));
+	app.post("/api/setup-mode", (c) => setupMode(c, first));
+
+	app.get("/api/repos", (c) => c.json(repos.map(repoInfo)));
+
+	// Per-repo surface. Registered before the `/api` mount below so that
+	// mount's "not configured" gate never sees `/api/repos/...` requests.
+	for (const repo of repos) {
+		app.post(`/api/repos/${repo.key}/setup-mode`, (c) => setupMode(c, repo));
+		app.get(`/repos/${repo.key}/setup`, (c) => {
+			if (repo.ctx !== null || repo.error !== null) return c.redirect("/");
+			return c.html(
+				setupPage(repo.setupReason ?? "", `/api/repos/${repo.key}/setup-mode`, repo.name),
+			);
+		});
+		app.route(`/api/repos/${repo.key}`, buildApiRoutes(repo));
+	}
+	app.all("/api/repos/*", (c) => c.json({ error: "unknown repo" }, 404));
+
+	// The single-folder routes (`/api/tasks/...`): the first repo.
+	app.route("/api", buildApiRoutes(first));
 
 	app.get(
 		"/ws",
@@ -262,7 +349,7 @@ export async function runWeb(options: RunWebOptions = {}): Promise<RunWebHandle>
 	}
 
 	const close = async (): Promise<void> => {
-		if (state.unsubscribe) await state.unsubscribe();
+		await Promise.all(repos.map((r) => r.unsubscribe?.()));
 		const s = server as unknown as {
 			closeAllConnections?: () => void;
 			closeIdleConnections?: () => void;
@@ -277,15 +364,24 @@ export async function runWeb(options: RunWebOptions = {}): Promise<RunWebHandle>
 		port: actualPort,
 		close,
 		get context() {
-			return state.ctx;
+			return first.ctx;
 		},
 		get needsSetup() {
-			return state.ctx === null;
+			return first.ctx === null;
+		},
+		get repos() {
+			return repos.map((r) => ({
+				key: r.key,
+				name: r.name,
+				path: r.cwd,
+				context: r.ctx,
+				needsSetup: r.ctx === null && r.error === null,
+			}));
 		},
 	};
 }
 
-function setupPage(reason: string): string {
+function setupPage(reason: string, action: string, repoName?: string): string {
 	// The internal detection reason is developer-speak ("no storage
 	// signals found, but this is a git repo") — translate the known case
 	// into a welcome, and keep whatever it was as a small footnote.
@@ -338,9 +434,9 @@ function setupPage(reason: string): string {
 </head>
 <body>
 <div class="brand"><span class="brand-logo">O</span><span class="brand-name">Ordna</span></div>
-<h1>Welcome!</h1>
+<h1>${repoName ? `Set up ${escapeHtml(repoName)}` : "Welcome!"}</h1>
 <p class="lede">${lede}</p>
-<form method="post" action="/api/setup-mode">
+<form method="post" action="${escapeHtml(action)}">
   <div class="options">
     <label class="option">
       <input type="radio" name="storage" value="file" checked />

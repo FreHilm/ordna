@@ -1,5 +1,6 @@
 import {
 	type StoreContext,
+	type Task,
 	addAttachment,
 	canAttach,
 	canFetch,
@@ -14,7 +15,7 @@ import {
 	updateTask,
 } from "@frehilm/ordna-core";
 import { Hono } from "hono";
-import { toWireTask } from "../shared/types.js";
+import { type UiConfig, type WireTask, toWireTask as toWire } from "../shared/types.js";
 import { type AgentHookConfig, postAgent } from "./agent.js";
 
 /**
@@ -24,12 +25,28 @@ import { type AgentHookConfig, postAgent } from "./agent.js";
  * as soon as `state.ctx` becomes non-null.
  */
 export interface ApiState {
+	/** Key of the repo these routes serve; stamped on every task sent out. */
+	key: string;
 	ctx: StoreContext | null;
 	agentHook: AgentHookConfig | null;
 }
 
+export function uiConfig(state: ApiState & { ctx: StoreContext }): UiConfig {
+	return {
+		...state.ctx.config,
+		agentHook: state.agentHook ? { enabled: true, label: state.agentHook.label } : null,
+		capabilities: { fetch: canFetch(state.ctx), attach: canAttach(state.ctx) },
+	};
+}
+
+/**
+ * The task API for one repo. Mounted once per repo at
+ * `/api/repos/:key`, and once more at `/api` for the first repo so the
+ * single-folder routes keep working.
+ */
 export function buildApiRoutes(state: ApiState): Hono {
 	const api = new Hono();
+	const toWireTask = (task: Task): WireTask => toWire(task, state.key);
 
 	// Gate every /api/* request on a configured context. The outer gate in
 	// start.ts already short-circuits non-setup paths when ctx is null, so
@@ -41,12 +58,7 @@ export function buildApiRoutes(state: ApiState): Hono {
 	});
 
 	api.get("/config", (c) => {
-		const ctx = state.ctx as StoreContext;
-		return c.json({
-			...ctx.config,
-			agentHook: state.agentHook ? { enabled: true, label: state.agentHook.label } : null,
-			capabilities: { fetch: canFetch(ctx), attach: canAttach(ctx) },
-		});
+		return c.json(uiConfig({ ...state, ctx: state.ctx as StoreContext }));
 	});
 
 	api.post("/fetch", async (c) => {
@@ -98,7 +110,9 @@ export function buildApiRoutes(state: ApiState): Hono {
 
 	api.patch("/tasks/:id", async (c) => {
 		const id = c.req.param("id");
-		const patch = await c.req.json();
+		// `repo` is a wire-only field (which board repo a task came from);
+		// it must never reach a task file.
+		const { repo: _repo, ...patch } = (await c.req.json()) as Record<string, unknown>;
 		try {
 			const task = await updateTask(id, patch, state.ctx as StoreContext);
 			return c.json(toWireTask(task));

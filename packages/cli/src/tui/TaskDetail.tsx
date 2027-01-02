@@ -3,10 +3,13 @@ import { Box, Text, useInput } from "ink";
 import type React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatBytes } from "../lib/attachment-utils.js";
+import type { RepoTag } from "./repos.js";
 import { colorForStatus, theme } from "./theme.js";
 
 interface Props {
 	task: Task;
+	/** Set on a multi-repo board: shown before the id. */
+	repo?: RepoTag | undefined;
 	/**
 	 * Attachment to pre-select on mount. Set when the detail view remounts
 	 * after a round-trip through the file viewer so the selection doesn't
@@ -53,6 +56,7 @@ function wrapText(text: string, width: number): string[] {
 
 export function TaskDetail({
 	task,
+	repo,
 	initialAttachmentId,
 	canAttach,
 	onClose,
@@ -245,6 +249,7 @@ export function TaskDetail({
 			overflowY="hidden"
 		>
 			<Box>
+				{repo ? <Text color={repo.color}>{`${repo.name} `}</Text> : null}
 				<Text color={theme.accent} bold>
 					{task.id}
 				</Text>

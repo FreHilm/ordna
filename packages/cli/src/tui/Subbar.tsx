@@ -11,6 +11,8 @@ function filterLabel(filter: SidebarItem): string {
 			return "Archived";
 		case "status":
 			return filter.status;
+		case "repo":
+			return `repo: ${filter.name}`;
 		case "priority":
 			return `priority: ${filter.value}`;
 		case "tag":

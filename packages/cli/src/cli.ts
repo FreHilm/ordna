@@ -106,11 +106,17 @@ export function buildProgram(): Command {
 
 	program
 		.command("web")
-		.description("Start the local web Kanban (opens browser)")
+		.description(
+			"Start the local web Kanban (opens browser). With several paths, one board shows the tasks of all of them.",
+		)
+		.argument("[paths...]", "project folders to show (default: the current folder)")
 		.option("-p, --port <port>", "port (default from config)", (v) => Number.parseInt(v, 10))
 		.option("-h, --host <host>", "host", "127.0.0.1")
 		.option("--no-open", "do not open browser")
-		.action((opts) => runWebCommand(opts));
+		// commander turns `--no-open` into `open: false`, not `noOpen`.
+		.action((paths: string[], opts) =>
+			runWebCommand({ ...opts, paths, noOpen: opts.open === false }),
+		);
 
 	const skill = program.command("skill").description("Manage the Ordna agent skill (AGENTS.md)");
 	skill
@@ -129,10 +135,13 @@ export function buildProgram(): Command {
 
 	program
 		.command("board")
-		.description("Open the Kanban TUI (default)")
-		.action(async () => {
+		.description(
+			"Open the Kanban TUI (default). With several paths, one board shows the tasks of all of them.",
+		)
+		.argument("[paths...]", "project folders to show (default: the current folder)")
+		.action(async (paths: string[]) => {
 			const { runBoard } = await import("./tui/index.js");
-			await runBoard();
+			await runBoard(paths.length > 0 ? { paths } : {});
 		});
 
 	program.action(async () => {

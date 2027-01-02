@@ -1,4 +1,5 @@
-import type { Task } from "@frehilm/ordna-core";
+import type { BoardRepo, BoardTask } from "./repos.js";
+import { repoColor, repoLabels } from "./repos.js";
 import { Box, Text } from "ink";
 import React, { useMemo } from "react";
 import { colorForStatus, tagColor, theme } from "./theme.js";
@@ -7,6 +8,8 @@ export type SidebarItem =
 	| { kind: "all" }
 	| { kind: "status"; status: string }
 	| { kind: "archived" }
+	// Multi-repo boards only: everything in one repo. `name` is for display.
+	| { kind: "repo"; repo: string; name: string }
 	| { kind: "priority"; value: "high" | "medium" | "low" }
 	| { kind: "tag"; tag: string }
 	// `name: null` filters for unassigned tasks.
@@ -27,6 +30,8 @@ function rowKey(item: SidebarItem): string {
 			return "archived";
 		case "status":
 			return `status:${item.status}`;
+		case "repo":
+			return `repo:${item.repo}`;
 		case "priority":
 			return `priority:${item.value}`;
 		case "tag":
@@ -37,16 +42,33 @@ function rowKey(item: SidebarItem): string {
 }
 
 export function buildSidebarRows(
-	tasks: Task[],
+	tasks: BoardTask[],
 	statuses: string[],
 	activeFilter?: SidebarItem,
+	/** Pass the board's repos when there is more than one, for a Repos section. */
+	boardRepos?: BoardRepo[] | null,
 ): {
+	repos: SidebarRow[];
 	views: SidebarRow[];
 	priorities: SidebarRow[];
 	assignees: SidebarRow[];
 	tags: SidebarRow[];
 } {
 	const active = tasks.filter((t) => t.status !== "archived");
+
+	const labels = boardRepos ? repoLabels(boardRepos) : {};
+	const repos: SidebarRow[] = (boardRepos ?? []).flatMap((r, i) =>
+		r.ctx
+			? [
+					{
+						item: { kind: "repo", repo: r.key, name: labels[r.key] ?? r.name },
+						label: labels[r.key] ?? r.name,
+						count: active.filter((t) => t.repo === r.key).length,
+						dotColor: repoColor(i),
+					} satisfies SidebarRow,
+				]
+			: [],
+	);
 
 	const views: SidebarRow[] = [];
 	views.push({ item: { kind: "all" }, label: "All tasks", count: active.length });
@@ -144,11 +166,12 @@ export function buildSidebarRows(
 		});
 	}
 
-	return { views, priorities, assignees, tags };
+	return { repos, views, priorities, assignees, tags };
 }
 
-export function matchesFilter(task: Task, filter: SidebarItem): boolean {
+export function matchesFilter(task: BoardTask, filter: SidebarItem): boolean {
 	if (filter.kind === "all") return task.status !== "archived";
+	if (filter.kind === "repo") return task.repo === filter.repo && task.status !== "archived";
 	if (filter.kind === "archived") return task.status === "archived";
 	if (filter.kind === "status") return task.status === filter.status;
 	if (filter.kind === "priority") return task.priority === filter.value;
@@ -159,6 +182,7 @@ export function matchesFilter(task: Task, filter: SidebarItem): boolean {
 
 interface Props {
 	rows: {
+		repos: SidebarRow[];
 		views: SidebarRow[];
 		priorities: SidebarRow[];
 		assignees: SidebarRow[];
@@ -184,6 +208,7 @@ function buildLines(rows: Props["rows"]): SidebarLine[] {
 		lines.push({ kind: "header", title });
 		for (const row of sectionRows) lines.push({ kind: "row", row });
 	};
+	section("Repos", rows.repos);
 	section("Views", rows.views);
 	section("Priority", rows.priorities);
 	section("People", rows.assignees);

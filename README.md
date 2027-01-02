@@ -58,6 +58,8 @@ ordna create "Implement payment flow" -p high
 ordna create "Write tests" -d T-001              # depends on T-001
 ordna                                            # opens the TUI
 ordna web                                        # opens the browser Kanban
+ordna web ../api ../webapp                       # one board over several projects
+ordna board ../api ../webapp                     # the same in the TUI
 ```
 
 You now have:
@@ -282,6 +284,8 @@ When the host is configured, both UIs show a button (web cards + modal head, TUI
   "context": { "tasksDir": "tasks", "cwd": "/path/to/repo", "schema": "ordna" }
 }
 ```
+
+On a board over several projects (`ordna web <paths...>`), `context.cwd` is the folder of the repo the task lives in.
 
 The hook is **strictly opt-in**. With no env var and no programmatic option, the button doesn't appear and standalone behavior is unchanged.
 

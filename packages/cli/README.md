@@ -34,11 +34,15 @@ ordna move <id> <status>  Change status (depends_on gate on the terminal status)
 ordna assign <id> [name]  Omit name to unassign
 ordna commit [-m msg]     Stage tasks/ and git commit
 ordna web [-p port]       Start the local web Kanban (delegates to @frehilm/ordna-web)
+ordna web <paths...>      One web Kanban over several project folders
+ordna board <paths...>    One TUI board over several project folders
 ```
 
 ## TUI
 
 Launch with `ordna` or `ordna board`. Three-pane layout: topbar · filter sidebar · board (columns) · subbar · footer hints.
+
+`ordna board ../api ../webapp` shows one board over several project folders. Each card names its repo before its id, the sidebar gets a **Repos** section (pick one to see only that repo, with its own columns), and the columns are every status any repo has. `c` asks which repo the task goes into. A grabbed card steps over columns its repo has no status for. The shared board writes nothing about itself into the folders; a folder that still needs a storage mode is left out and named in the header (run `ordna` there once to set it up).
 
 | Key            | Action                                   |
 |----------------|------------------------------------------|

@@ -1,12 +1,17 @@
 import { useDraggable } from "@dnd-kit/core";
 import { CSS } from "@dnd-kit/utilities";
 import { useMemo, useRef } from "react";
-import type { AgentHookInfo, WireTask } from "../shared/types.js";
+import { type AgentHookInfo, type WireTask, taskUid } from "../shared/types.js";
 import { ACCEPTANCE_HEADING_RE, parseAcceptance } from "./acceptance.js";
 import { Avatar, Icon, tagColor } from "./icons.js";
+import { RepoBadge, type RepoBadgeInfo } from "./repos.js";
 
+// Callbacks receive the task's board-wide uid (`taskUid`), not its id:
+// ids repeat across repos.
 interface Props {
 	task: WireTask;
+	/** Set on a multi-repo board: the badge naming the task's repo. */
+	repo?: RepoBadgeInfo;
 	overlay?: boolean;
 	compact?: boolean;
 	onSelect?: (id: string) => void;
@@ -20,6 +25,7 @@ const CLICK_THRESHOLD_PX = 5;
 
 export function Card({
 	task,
+	repo,
 	overlay,
 	compact,
 	onSelect,
@@ -32,6 +38,7 @@ export function Card({
 		return (
 			<CardContent
 				task={task}
+				repo={repo}
 				compact={compact}
 				className={`card overlay${compact ? " compact" : ""}`}
 			/>
@@ -40,6 +47,7 @@ export function Card({
 	return (
 		<DraggableCard
 			task={task}
+			repo={repo}
 			compact={compact}
 			onSelect={onSelect}
 			onEdit={onEdit}
@@ -52,6 +60,7 @@ export function Card({
 
 function DraggableCard({
 	task,
+	repo,
 	compact,
 	onSelect,
 	onEdit,
@@ -60,6 +69,7 @@ function DraggableCard({
 	onAgent,
 }: {
 	task: WireTask;
+	repo?: RepoBadgeInfo;
 	compact?: boolean;
 	onSelect?: (id: string) => void;
 	onEdit?: (id: string) => void;
@@ -67,8 +77,9 @@ function DraggableCard({
 	agentHook?: AgentHookInfo | null;
 	onAgent?: (id: string) => void;
 }): JSX.Element {
+	const uid = taskUid(task);
 	const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({
-		id: task.id,
+		id: uid,
 	});
 	const downPos = useRef<{ x: number; y: number } | null>(null);
 
@@ -98,11 +109,12 @@ function DraggableCard({
 				if (isDragging) return;
 				const dx = Math.abs(e.clientX - start.x);
 				const dy = Math.abs(e.clientY - start.y);
-				if (dx < CLICK_THRESHOLD_PX && dy < CLICK_THRESHOLD_PX) onSelect(task.id);
+				if (dx < CLICK_THRESHOLD_PX && dy < CLICK_THRESHOLD_PX) onSelect(uid);
 			}}
 		>
 			<CardContent
 				task={task}
+				repo={repo}
 				compact={compact}
 				className={`card ${isDragging ? "dragging" : ""}${compact ? " compact" : ""}`}
 			/>
@@ -115,7 +127,7 @@ function DraggableCard({
 						aria-label={`Send to ${agentHook.label}`}
 						onClick={(e) => {
 							stop(e);
-							onAgent?.(task.id);
+							onAgent?.(uid);
 						}}
 					>
 						{agentHook.label}
@@ -128,7 +140,7 @@ function DraggableCard({
 					aria-label="Edit task"
 					onClick={(e) => {
 						stop(e);
-						onEdit?.(task.id);
+						onEdit?.(uid);
 					}}
 				>
 					Edit
@@ -140,7 +152,7 @@ function DraggableCard({
 					aria-label="Delete task"
 					onClick={(e) => {
 						stop(e);
-						onDelete?.(task.id);
+						onDelete?.(uid);
 					}}
 				>
 					Delete
@@ -152,10 +164,12 @@ function DraggableCard({
 
 function CardContent({
 	task,
+	repo,
 	className,
 	compact,
 }: {
 	task: WireTask;
+	repo?: RepoBadgeInfo;
 	className: string;
 	compact?: boolean;
 }): JSX.Element {
@@ -189,6 +203,7 @@ function CardContent({
 				// edge instead of hanging indented under the title column.
 				<div className="card-head">
 					<span className="card-title">
+						{repo ? <RepoBadge repo={repo} /> : null}
 						<span className="card-id">{task.id}</span>
 						{task.title}
 					</span>
@@ -212,6 +227,7 @@ function CardContent({
 				// the spelled-out priority badge, title beneath.
 				<>
 					<div className="card-row">
+						{repo ? <RepoBadge repo={repo} /> : null}
 						<span className="card-id">{task.id}</span>
 						{task.priority ? (
 							<span className={`prio-badge ${task.priority}`}>{task.priority}</span>

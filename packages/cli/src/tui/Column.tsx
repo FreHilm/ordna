@@ -1,19 +1,24 @@
-import type { Task } from "@frehilm/ordna-core";
 import { Box, Text } from "ink";
 import React from "react";
 import { Card } from "./Card.js";
+import { type BoardTask, type RepoTag, uidOf } from "./repos.js";
 import { colorForStatus, theme } from "./theme.js";
 
 interface Props {
 	status: string;
 	statusIndex: number;
-	visibleTasks: Task[];
+	visibleTasks: BoardTask[];
 	totalTasks: number;
 	aboveCount: number;
 	belowCount: number;
 	focused: boolean;
 	selectedRelativeIndex: number;
+	/** Board-wide uid (`uidOf`) of the grabbed task, if any. */
 	grabbedId: string | null;
+	/** Set on a multi-repo board: tag per repo key. Must be a stable reference. */
+	repoTags?: Record<string, RepoTag> | null;
+	/** True while the grabbed task's repo has no such status: it can't land here. */
+	dimmed?: boolean;
 	width: number;
 	height: number;
 }
@@ -28,10 +33,12 @@ function ColumnImpl({
 	focused,
 	selectedRelativeIndex,
 	grabbedId,
+	repoTags,
+	dimmed,
 	width,
 	height,
 }: Props): React.JSX.Element {
-	const borderColor = focused ? theme.accent : theme.border;
+	const borderColor = focused ? theme.accent : dimmed ? theme.textFaint : theme.border;
 	const statusColor = colorForStatus(status, statusIndex);
 	const innerWidth = Math.max(0, width - 4);
 
@@ -49,7 +56,7 @@ function ColumnImpl({
 				<Text color={borderColor}>{titleLineLead}</Text>
 				<Text color={statusColor}>●</Text>
 				<Text> </Text>
-				<Text color={focused ? theme.text : theme.textDim} bold>
+				<Text color={focused ? theme.text : dimmed ? theme.textFaint : theme.textDim} bold>
 					{titleText}
 				</Text>
 				<Text color={theme.textMuted}>{` ${countText}`}</Text>
@@ -77,11 +84,12 @@ function ColumnImpl({
 				) : (
 					visibleTasks.map((task, index) => (
 						<Card
-							key={task.id}
+							key={uidOf(task)}
 							task={task}
+							repo={repoTags?.[task.repo]}
 							focused={focused}
 							selected={focused && index === selectedRelativeIndex}
-							grabbed={grabbedId === task.id}
+							grabbed={grabbedId === uidOf(task)}
 							width={innerWidth}
 						/>
 					))
@@ -99,7 +107,7 @@ function ColumnImpl({
 
 // `visibleTasks` is rebuilt with `.slice()` on every render, so default
 // shallow equality would always say "different." Compare element-wise by
-// (id, rawContent) — that's the parser's full-file fingerprint, so unchanged
+// (repo, id, rawContent) — that's the parser's full-file fingerprint, so unchanged
 // tasks compare equal even after a re-read from disk.
 export const Column = React.memo(ColumnImpl, (prev, next) => {
 	if (
@@ -111,6 +119,8 @@ export const Column = React.memo(ColumnImpl, (prev, next) => {
 		prev.focused !== next.focused ||
 		prev.selectedRelativeIndex !== next.selectedRelativeIndex ||
 		prev.grabbedId !== next.grabbedId ||
+		prev.repoTags !== next.repoTags ||
+		prev.dimmed !== next.dimmed ||
 		prev.width !== next.width ||
 		prev.height !== next.height
 	) {
@@ -124,7 +134,7 @@ export const Column = React.memo(ColumnImpl, (prev, next) => {
 		const tb = b[i];
 		if (!ta || !tb) return false;
 		if (ta === tb) continue;
-		if (ta.id !== tb.id || ta.rawContent !== tb.rawContent) return false;
+		if (ta.id !== tb.id || ta.repo !== tb.repo || ta.rawContent !== tb.rawContent) return false;
 	}
 	return true;
 });

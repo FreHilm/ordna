@@ -2,12 +2,17 @@ import { useEffect, useRef, useState } from "react";
 import { Icon } from "./icons.js";
 
 interface Props {
-	onSubmit: (title: string) => void;
+	/** The repos a task can be created in. More than one shows a picker. */
+	repos: { key: string; name: string }[];
+	/** The repo preselected in the picker. */
+	defaultRepo: string;
+	onSubmit: (title: string, repo: string) => void;
 	onCancel: () => void;
 }
 
-export function CreateModal({ onSubmit, onCancel }: Props): JSX.Element {
+export function CreateModal({ repos, defaultRepo, onSubmit, onCancel }: Props): JSX.Element {
 	const [title, setTitle] = useState("");
+	const [repo, setRepo] = useState(defaultRepo);
 	const ref = useRef<HTMLInputElement>(null);
 
 	useEffect(() => {
@@ -44,9 +49,21 @@ export function CreateModal({ onSubmit, onCancel }: Props): JSX.Element {
 						onChange={(e) => setTitle(e.target.value)}
 						placeholder="Task title"
 						onKeyDown={(e) => {
-							if (e.key === "Enter" && title.trim().length > 0) onSubmit(title.trim());
+							if (e.key === "Enter" && title.trim().length > 0) onSubmit(title.trim(), repo);
 						}}
 					/>
+					{repos.length > 1 ? (
+						<label className="create-repo">
+							<span>Repo</span>
+							<select className="select" value={repo} onChange={(e) => setRepo(e.target.value)}>
+								{repos.map((r) => (
+									<option key={r.key} value={r.key}>
+										{r.name}
+									</option>
+								))}
+							</select>
+						</label>
+					) : null}
 					<div
 						style={{
 							display: "flex",
@@ -62,7 +79,7 @@ export function CreateModal({ onSubmit, onCancel }: Props): JSX.Element {
 							type="button"
 							className="btn btn-primary"
 							disabled={title.trim().length === 0}
-							onClick={() => onSubmit(title.trim())}
+							onClick={() => onSubmit(title.trim(), repo)}
 						>
 							Create
 						</button>

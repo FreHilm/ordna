@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { WireTask } from "../shared/types.js";
+import { type WireTask, taskUid } from "../shared/types.js";
 import { Icon } from "./icons.js";
 
 export interface PaletteAction {
@@ -12,6 +12,8 @@ export interface PaletteAction {
 
 interface Props {
 	tasks: WireTask[];
+	/** Set on a multi-repo board: repo name per key, shown with the task id. */
+	repoNames?: Record<string, string> | null;
 	actions: PaletteAction[];
 	onOpenTask: (id: string) => void;
 	onClose: () => void;
@@ -26,7 +28,13 @@ interface Entry {
 	run: () => void;
 }
 
-export function CommandPalette({ tasks, actions, onOpenTask, onClose }: Props): JSX.Element {
+export function CommandPalette({
+	tasks,
+	repoNames,
+	actions,
+	onOpenTask,
+	onClose,
+}: Props): JSX.Element {
 	const [query, setQuery] = useState("");
 	const [index, setIndex] = useState(0);
 	const inputRef = useRef<HTMLInputElement>(null);
@@ -47,10 +55,10 @@ export function CommandPalette({ tasks, actions, onOpenTask, onClose }: Props): 
 		}));
 		const taskEntries: Entry[] = tasks.map((t) => ({
 			kind: "task",
-			id: t.id,
+			id: taskUid(t),
 			label: t.title,
-			hint: t.id,
-			run: () => onOpenTask(t.id),
+			hint: repoNames ? `${repoNames[t.repo] ?? t.repo} · ${t.id}` : t.id,
+			run: () => onOpenTask(taskUid(t)),
 		}));
 		const all = [...actionEntries, ...taskEntries];
 		if (!q) return all.slice(0, 40);
@@ -61,7 +69,7 @@ export function CommandPalette({ tasks, actions, onOpenTask, onClose }: Props): 
 					(e.hint ?? "").toLowerCase().includes(q),
 			)
 			.slice(0, 40);
-	}, [actions, tasks, query, onOpenTask]);
+	}, [actions, tasks, repoNames, query, onOpenTask]);
 
 	useEffect(() => {
 		setIndex(0);

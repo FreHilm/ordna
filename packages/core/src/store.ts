@@ -61,8 +61,13 @@ export type ListTasksOptions = ListOptions;
  *    for v1 to combine
  *  - `storage: namespace` is reserved for T-032; rejected for now
  */
-export function createContext(cwd: string = process.cwd()): StoreContext {
-	const config = loadConfig({ cwd });
+export function createContext(
+	cwd: string = process.cwd(),
+	overrides?: Partial<OrdnaConfig>,
+): StoreContext {
+	// `overrides` win over `.ordna/config.yaml` for this context only and
+	// are never written back — for callers that must not touch the folder.
+	const config = loadConfig(overrides ? { cwd, overrides } : { cwd });
 	const tasksDir = resolveTasksDir(config, cwd);
 
 	if (config.storage === "hybrid") {

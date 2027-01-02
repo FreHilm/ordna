@@ -19,6 +19,23 @@ ordna web
 
 Flags: `--port <n>`, `--host <h>`, `--no-open`.
 
+### One board over several projects
+
+```bash
+ordna web ../api ../webapp ../docs
+```
+
+Give `ordna web` a list of folders and it shows one board built from all of them. Each folder stays its own Ordna project, with its own config, storage and task ids.
+
+- Cards from all repos share the columns; each card carries a badge naming its repo, and the sidebar gets a **Repos** section to narrow the board to one or more of them.
+- The columns are every status any repo has. A card can only be dropped into a column its own repo has; the others dim while you drag it.
+- **New task** asks which repo the task goes into.
+- A folder that has no storage mode yet is listed as "set up" in the sidebar and does not hold up the others.
+
+The shared board is only a view. It stores nothing about itself in the folders, and when a folder has no `.ordna/config.yaml` it uses the detected storage mode without writing one. Running `ordna web` (or the TUI) inside any of the folders works as before.
+
+With no paths, or one, `ordna web` is the regular single-project board. The TUI does the same with `ordna board <paths...>`.
+
 ## Run programmatically
 
 ```ts
@@ -38,6 +55,30 @@ const handle = await runWeb({
 console.log(`Listening on http://127.0.0.1:${handle.port}`);
 await handle.close();            // graceful shutdown
 ```
+
+Pass `paths` instead of `cwd` for one board over several folders:
+
+```ts
+const handle = await runWeb({
+  paths: ["/work/api", "/work/webapp"],
+  port: 0,
+  openBrowser: false,
+});
+
+handle.repos;
+// [{ key: "api", name: "api", path: "/work/api", context, needsSetup: false }, …]
+```
+
+Each folder gets a `key` (its basename, made URL-safe; `app`, `app-2`, … when basenames repeat).
+
+| | Single folder | Any board |
+|---|---|---|
+| Repo list | | `GET /api/repos` → `RepoInfo[]` (`key`, `name`, `path`, `ready`, `needsSetup`, `reason`, `config`) |
+| Tasks | `/api/tasks/...` (the first folder) | `/api/repos/:key/tasks/...`, same routes and bodies |
+| Config, fetch | `/api/config`, `/api/fetch` | `/api/repos/:key/config`, `/api/repos/:key/fetch` |
+| Setup | `POST /api/setup-mode` | page `GET /repos/:key/setup`, `POST /api/repos/:key/setup-mode` |
+
+Task ids are only unique within a repo, so every task on the wire carries `repo` (the key), and every `/ws` event does too: `{ type: "added" | "changed", repo, task }`, `{ type: "removed", repo, id }`, `{ type: "renamed", repo, oldId, newId, task }`. `{ type: "repos-changed" }` is sent when a folder finishes setup. The agent hook's `context.cwd` is the path of the repo the task lives in.
 
 ## Web UI
 

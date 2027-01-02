@@ -5,7 +5,6 @@ import {
 	ARCHIVED_STATUS,
 	type Attachment,
 	type StoreContext,
-	type Task,
 	type TaskEvent,
 	addAttachment,
 	canAttach,
@@ -15,8 +14,10 @@ import {
 	fetchTasks,
 	getTask,
 	listTasks,
+	mergeStatuses,
 	moveTask,
 	removeAttachment,
+	repoKeys,
 	updateTask,
 	watchTasks,
 } from "@frehilm/ordna-core";
@@ -42,19 +43,31 @@ import { TaskDetail } from "./TaskDetail.js";
 import { TaskEditor } from "./TaskEditor.js";
 import { TextPrompt } from "./TextPrompt.js";
 import { useTerminalSize } from "./hooks.js";
+import {
+	type BoardRepo,
+	type BoardTask,
+	type RepoTag,
+	plainTask,
+	repoColor,
+	repoLabels,
+	tagTask,
+	uidOf,
+} from "./repos.js";
 import { theme } from "./theme.js";
 
 type Mode =
 	| { kind: "browse" }
 	// `focusAttId` restores the attachment selection when the detail view
 	// remounts after a round-trip through the file viewer.
-	| { kind: "detail"; task: Task; focusAttId?: string }
-	| { kind: "edit"; task: Task; returnTo: "browse" | "detail" }
-	| { kind: "create" }
-	| { kind: "assign"; task: Task }
-	| { kind: "move"; task: Task }
-	| { kind: "attach"; task: Task }
-	| { kind: "viewfile"; task: Task; att: Attachment }
+	| { kind: "detail"; task: BoardTask; focusAttId?: string }
+	| { kind: "edit"; task: BoardTask; returnTo: "browse" | "detail" }
+	// Multi-repo boards ask which repo a new task goes into first.
+	| { kind: "pickRepo" }
+	| { kind: "create"; repo: string }
+	| { kind: "assign"; task: BoardTask }
+	| { kind: "move"; task: BoardTask }
+	| { kind: "attach"; task: BoardTask }
+	| { kind: "viewfile"; task: BoardTask; att: Attachment }
 	| { kind: "error"; message: string }
 	| { kind: "search" };
 
@@ -62,8 +75,8 @@ type Focus = "board" | "sidebar";
 
 const SIDEBAR_WIDTH = 22;
 
-function groupByStatus(tasks: Task[], statuses: string[]): Map<string, Task[]> {
-	const groups = new Map<string, Task[]>();
+function groupByStatus(tasks: BoardTask[], statuses: string[]): Map<string, BoardTask[]> {
+	const groups = new Map<string, BoardTask[]>();
 	for (const status of statuses) groups.set(status, []);
 	for (const task of tasks) {
 		const bucket = groups.get(task.status);
@@ -73,17 +86,22 @@ function groupByStatus(tasks: Task[], statuses: string[]): Map<string, Task[]> {
 }
 
 function flattenSidebarRows(rows: ReturnType<typeof buildSidebarRows>): SidebarRow[] {
-	return [...rows.views, ...rows.priorities, ...rows.assignees, ...rows.tags];
+	return [...rows.repos, ...rows.views, ...rows.priorities, ...rows.assignees, ...rows.tags];
 }
 
 // Insert-or-replace a task in the sorted list. If the task is already present
 // with identical rawContent, the previous array reference is returned so
 // React/Ink + the Card/Column memos bail out without re-rendering.
-function mergeTask(prev: Task[], task: Task): Task[] {
-	const idx = prev.findIndex((t) => t.id === task.id);
+// By id, then by repo: on a multi-repo board the T-001s sit together.
+function compareTasks(a: BoardTask, b: BoardTask): number {
+	return a.id.localeCompare(b.id, undefined, { numeric: true }) || a.repo.localeCompare(b.repo);
+}
+
+function mergeTask(prev: BoardTask[], task: BoardTask): BoardTask[] {
+	const idx = prev.findIndex((t) => t.id === task.id && t.repo === task.repo);
 	if (idx === -1) {
 		const next = [...prev, task];
-		next.sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
+		next.sort(compareTasks);
 		return next;
 	}
 	const existing = prev[idx];
@@ -93,7 +111,7 @@ function mergeTask(prev: Task[], task: Task): Task[] {
 	return next;
 }
 
-function matchesSearch(task: Task, q: string): boolean {
+function matchesSearch(task: BoardTask, q: string): boolean {
 	if (!q) return true;
 	return (
 		task.title.toLowerCase().includes(q) ||
@@ -102,28 +120,81 @@ function matchesSearch(task: Task, q: string): boolean {
 	);
 }
 
-function removeTaskByPath(prev: Task[], filePath: string): Task[] {
-	const idx = prev.findIndex((t) => t.filePath === filePath);
+function removeTaskByPath(prev: BoardTask[], repo: string, filePath: string): BoardTask[] {
+	const idx = prev.findIndex((t) => t.repo === repo && t.filePath === filePath);
 	if (idx === -1) return prev;
 	return prev.filter((_, i) => i !== idx);
 }
 
 export interface AppProps {
 	agentHook?: AgentHookConfig | null;
+	/**
+	 * The folders to build the board from. Omit for the current folder.
+	 * More than one turns on the multi-repo parts of the UI (repo tag on
+	 * cards, Repos in the sidebar, a repo choice when creating).
+	 */
+	repos?: BoardRepo[];
 }
 
-export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Element {
+function currentFolderRepo(): BoardRepo {
+	const ctx = createStoreContext();
+	return {
+		key: repoKeys([ctx.cwd])[0] as string,
+		name: basename(ctx.cwd) || ctx.cwd,
+		path: ctx.cwd,
+		ctx,
+		reason: null,
+	};
+}
+
+export function App({
+	agentHook: agentHookProp,
+	repos: reposProp,
+}: AppProps = {}): React.JSX.Element {
 	const { exit } = useApp();
 	const { setRawMode } = useStdin();
 	const { rows: termRows, columns: termCols } = useTerminalSize();
-	const [ctx] = useState<StoreContext>(() => createStoreContext());
-	const [tasks, setTasks] = useState<Task[]>([]);
+	const [repos] = useState<BoardRepo[]>(() => reposProp ?? [currentFolderRepo()]);
+	const multi = repos.length > 1;
+	// The repos that opened. Everything below works on these; a folder that
+	// didn't open is only mentioned in the header.
+	const readyRepos = useMemo(
+		() => repos.flatMap((r) => (r.ctx ? [{ ...r, ctx: r.ctx }] : [])),
+		[repos],
+	);
+	const ctxByKey = useMemo(
+		() => Object.fromEntries(readyRepos.map((r) => [r.key, r.ctx])) as Record<string, StoreContext>,
+		[readyRepos],
+	);
+	// Every task on the board came from a ready repo, so its context exists.
+	const ctxOf = useCallback(
+		(task: { repo: string }): StoreContext => ctxByKey[task.repo] as StoreContext,
+		[ctxByKey],
+	);
+	const labels = useMemo(() => repoLabels(repos), [repos]);
+	const repoTags = useMemo<Record<string, RepoTag> | null>(() => {
+		if (!multi) return null;
+		return Object.fromEntries(
+			repos.map((r, i) => [r.key, { name: labels[r.key] ?? r.name, color: repoColor(i) }]),
+		);
+	}, [multi, repos, labels]);
+	const repoStatuses = useMemo(
+		() =>
+			Object.fromEntries(readyRepos.map((r) => [r.key, r.ctx.config.statuses])) as Record<
+				string,
+				string[]
+			>,
+		[readyRepos],
+	);
+	const [lastCreateRepo, setLastCreateRepo] = useState<string | null>(null);
+	const [tasks, setTasks] = useState<BoardTask[]>([]);
 	const [loaded, setLoaded] = useState(false);
 	const [columnIndex, setColumnIndex] = useState(0);
 	const [rowIndex, setRowIndex] = useState(0);
 	const [mode, setMode] = useState<Mode>({ kind: "browse" });
 	const [searchQuery, setSearchQuery] = useState("");
 	const [toast, setToast] = useState<string | null>(null);
+	// Board-wide uid (`uidOf`) of the task being moved with Space, if any.
 	const [grabbedId, setGrabbedId] = useState<string | null>(null);
 	const [filter, setFilter] = useState<SidebarItem>({ kind: "all" });
 	const [focus, setFocus] = useState<Focus>("board");
@@ -137,56 +208,66 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 		return loadAgentHook();
 	});
 
-	const statuses = ctx.config.statuses;
+	// One repo: its statuses. Several: every status any of them has.
+	const statuses = useMemo(
+		() => mergeStatuses(readyRepos.map((r) => r.ctx.config.statuses)),
+		[readyRepos],
+	);
 
 	// Reload reads the whole tasks directory once. Used only for the initial
 	// mount and after `launchEditor` (where an external editor's atomic
 	// write may bypass chokidar). Steady-state changes flow through
 	// `applyEvent` instead.
-	const reload = useCallback(async (): Promise<Task[]> => {
-		const fresh = await listTasks(ctx);
+	const reload = useCallback(async (): Promise<BoardTask[]> => {
+		const lists = await Promise.all(
+			readyRepos.map(async (r) => (await listTasks(r.ctx)).map((t) => tagTask(t, r.key))),
+		);
+		const fresh = lists.flat();
+		if (lists.length > 1) fresh.sort(compareTasks);
 		setTasks(fresh);
 		setLoaded(true);
 		return fresh;
-	}, [ctx]);
+	}, [readyRepos]);
 
 	// Watcher events are merged incrementally into state. `mergeTask` is
 	// idempotent: re-applying the same task (e.g., the chokidar event for
 	// our own write) returns the previous array reference, so memoized
 	// children skip rendering. Wrapped in `startTransition` so a burst of
 	// watcher events yields to user input.
-	const applyEvent = useCallback((event: TaskEvent): void => {
+	const applyEvent = useCallback((repo: string, event: TaskEvent): void => {
 		startTransition(() => {
 			if (event.type === "removed") {
-				setTasks((prev) => removeTaskByPath(prev, event.filePath));
+				setTasks((prev) => removeTaskByPath(prev, repo, event.filePath));
 			} else if (event.type === "renamed") {
 				// Drop the entry under the old id (if it's still there)
 				// and re-insert the renamed task under its new id. A toast
 				// nudges the user about the auto-renumber.
 				setTasks((prev) => {
-					const withoutOld = prev.filter((t) => t.id !== event.oldId);
-					return mergeTask(withoutOld, event.task);
+					const withoutOld = prev.filter((t) => !(t.repo === repo && t.id === event.oldId));
+					return mergeTask(withoutOld, tagTask(event.task, repo));
 				});
 				const msg = `Renamed ${event.oldId} → ${event.newId}`;
 				setToast(msg);
 				setTimeout(() => setToast((t) => (t === msg ? null : t)), 2500);
 			} else {
-				setTasks((prev) => mergeTask(prev, event.task));
+				setTasks((prev) => mergeTask(prev, tagTask(event.task, repo)));
 			}
 		});
 	}, []);
 
 	useEffect(() => {
 		void reload();
-		const unsubscribe = watchTasks(ctx, applyEvent);
+		const unsubscribes = readyRepos.map((r) =>
+			watchTasks(r.ctx, (event) => applyEvent(r.key, event)),
+		);
 		return () => {
-			void unsubscribe();
+			for (const unsubscribe of unsubscribes) void unsubscribe();
 		};
-	}, [ctx, reload, applyEvent]);
+	}, [readyRepos, reload, applyEvent]);
 
 	const sidebarRows = useMemo(
-		() => buildSidebarRows(tasks, statuses, filter),
-		[tasks, statuses, filter],
+		() => buildSidebarRows(tasks, statuses, filter, multi ? repos : null),
+		[tasks, statuses, filter, multi, repos],
 	);
 	const flatRows = useMemo(() => flattenSidebarRows(sidebarRows), [sidebarRows]);
 
@@ -202,10 +283,12 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 	const boardStatuses = useMemo(() => {
 		if (filter.kind === "archived") return [ARCHIVED_STATUS];
 		if (filter.kind === "status") return [filter.status];
+		// Narrowed to one repo: only the columns that repo has.
+		if (filter.kind === "repo") return repoStatuses[filter.repo] ?? statuses;
 		return statuses;
-	}, [filter, statuses]);
+	}, [filter, statuses, repoStatuses]);
 
-	const filteredTasks = useMemo<Task[]>(() => {
+	const filteredTasks = useMemo<BoardTask[]>(() => {
 		const q = searchQuery.toLowerCase();
 		return tasks.filter((t) => matchesFilter(t, filter) && matchesSearch(t, q));
 	}, [tasks, filter, searchQuery]);
@@ -217,7 +300,10 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 
 	const activeStatus = boardStatuses[columnIndex] ?? boardStatuses[0] ?? "";
 	const activeColumn = groups.get(activeStatus) ?? [];
-	const selectedTask: Task | undefined = activeColumn[rowIndex];
+	const selectedTask: BoardTask | undefined = activeColumn[rowIndex];
+	const grabbedTask = grabbedId ? (tasks.find((t) => uidOf(t) === grabbedId) ?? null) : null;
+	// While a task is grabbed: the statuses its repo has. Other columns dim.
+	const grabbedStatuses = grabbedTask ? (repoStatuses[grabbedTask.repo] ?? []) : null;
 
 	useEffect(() => {
 		if (columnIndex >= boardStatuses.length) setColumnIndex(0);
@@ -236,7 +322,7 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 	);
 
 	const launchEditor = useCallback(
-		(task: Task) => {
+		(task: BoardTask) => {
 			// Namespace-mode tasks live as git blobs and have no on-disk
 			// path — there's nothing to open in `$EDITOR`. Show a toast
 			// rather than spawning the editor with `undefined`.
@@ -264,13 +350,13 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 		if (grabbedId === null) return;
 		const targetStatus = boardStatuses[targetIndex];
 		if (!targetStatus) return;
-		const task = tasks.find((t) => t.id === grabbedId);
+		const task = grabbedTask;
 		if (!task || task.status === targetStatus) {
 			setColumnIndex(targetIndex);
 			return;
 		}
 		try {
-			const updated = await moveTask(grabbedId, targetStatus, ctx);
+			const updated = tagTask(await moveTask(task.id, targetStatus, ctxOf(task)), task.repo);
 			// Optimistic merge — the watcher's "changed" event arrives shortly
 			// after and is a no-op (rawContent matches). Compute next state
 			// imperatively too so cursor positioning uses the same view.
@@ -278,7 +364,7 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 			setTasks(next);
 			setColumnIndex(targetIndex);
 			const group = next.filter((t) => t.status === targetStatus);
-			const nextIdx = group.findIndex((t) => t.id === grabbedId);
+			const nextIdx = group.findIndex((t) => uidOf(t) === grabbedId);
 			const clampedIdx = Math.max(0, nextIdx);
 			setRowIndex(clampedIdx);
 			ensureRowVisible(targetStatus, clampedIdx, group);
@@ -287,9 +373,23 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 		}
 	};
 
-	const archiveSelected = async (task: Task): Promise<void> => {
+	// The column a grabbed task lands in when moved one step: the next one
+	// in that direction its repo has a status for. On a multi-repo board
+	// some columns belong to other repos only, and are stepped over.
+	const grabTarget = (direction: -1 | 1): number => {
+		const allowed = grabbedStatuses ?? [];
+		for (let i = columnIndex + direction; i >= 0 && i < boardStatuses.length; i += direction) {
+			if (allowed.includes(boardStatuses[i] as string)) return i;
+		}
+		return columnIndex;
+	};
+
+	const archiveSelected = async (task: BoardTask): Promise<void> => {
 		try {
-			const updated = await updateTask(task.id, { status: ARCHIVED_STATUS }, ctx);
+			const updated = tagTask(
+				await updateTask(task.id, { status: ARCHIVED_STATUS }, ctxOf(task)),
+				task.repo,
+			);
 			setTasks((prev) => mergeTask(prev, updated));
 			flashToast(`${task.id} archived`);
 		} catch (error) {
@@ -297,23 +397,25 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 		}
 	};
 
-	const attachSupported = canAttach(ctx);
-
 	// Re-read a task after an attachment mutation and refresh both the
 	// board state and the open detail view. The watcher fires too (and is
 	// a no-op merge), but file reads beat the poll/debounce so the detail
 	// updates instantly. Returns the fresh task so callers coming from a
 	// non-detail mode (e.g. the attach prompt) can land on it explicitly.
-	const refreshDetail = async (id: string): Promise<Task | null> => {
-		const fresh = await getTask(id, ctx);
-		if (!fresh) return null;
+	const refreshDetail = async (task: BoardTask): Promise<BoardTask | null> => {
+		const read = await getTask(task.id, ctxOf(task));
+		if (!read) return null;
+		const fresh = tagTask(read, task.repo);
 		setTasks((prev) => mergeTask(prev, fresh));
 		// Spread keeps `focusAttId` (and any future detail-mode extras) intact.
-		setMode((m) => (m.kind === "detail" && m.task.id === id ? { ...m, task: fresh } : m));
+		setMode((m) =>
+			m.kind === "detail" && uidOf(m.task) === uidOf(task) ? { ...m, task: fresh } : m,
+		);
 		return fresh;
 	};
 
-	const attachFile = async (task: Task, rawPath: string): Promise<void> => {
+	const attachFile = async (task: BoardTask, rawPath: string): Promise<void> => {
+		const ctx = ctxOf(task);
 		if (rawPath.trim().length === 0) {
 			setMode({ kind: "detail", task });
 			return;
@@ -325,7 +427,7 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 			// Close the prompt: we're in "attach" mode here, so refreshDetail's
 			// conditional mode-swap doesn't fire — set the detail view with the
 			// re-read task explicitly so the new attachment shows immediately.
-			const fresh = await refreshDetail(task.id);
+			const fresh = await refreshDetail(task);
 			setMode({ kind: "detail", task: fresh ?? task });
 			flashToast(`Attached ${att.name}`);
 		} catch (error) {
@@ -334,9 +436,9 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 		}
 	};
 
-	const openAttachmentFor = async (task: Task, att: Attachment): Promise<void> => {
+	const openAttachmentFor = async (task: BoardTask, att: Attachment): Promise<void> => {
 		try {
-			const path = await resolveOpenablePath(ctx, task, att);
+			const path = await resolveOpenablePath(ctxOf(task), task, att);
 			openPath(path);
 			flashToast(`Opening ${att.name}`);
 		} catch (error) {
@@ -344,20 +446,22 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 		}
 	};
 
-	const removeAttachmentFor = async (task: Task, att: Attachment): Promise<void> => {
+	const removeAttachmentFor = async (task: BoardTask, att: Attachment): Promise<void> => {
 		try {
-			await removeAttachment(task.id, att.id, ctx);
-			await refreshDetail(task.id);
+			await removeAttachment(task.id, att.id, ctxOf(task));
+			await refreshDetail(task);
 			flashToast(`Removed ${att.name}`);
 		} catch (error) {
 			flashToast((error as Error).message);
 		}
 	};
 
-	const triggerAgent = async (task: Task): Promise<void> => {
+	const triggerAgent = async (task: BoardTask): Promise<void> => {
 		if (!agentHook) return;
+		// The hook gets the task as stored, and the path of the task's own repo.
+		const ctx = ctxOf(task);
 		try {
-			const result = await sendAgent(agentHook, task, {
+			const result = await sendAgent(agentHook, plainTask(task), {
 				tasksDir: ctx.config.tasksDir,
 				cwd: ctx.cwd,
 				schema: ctx.config.schema,
@@ -372,27 +476,40 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 		}
 	};
 
-	const fetchSupported = canFetch(ctx);
+	const fetchRepos = useMemo(() => readyRepos.filter((r) => canFetch(r.ctx)), [readyRepos]);
+	const fetchSupported = fetchRepos.length > 0;
 	const runFetch = async (): Promise<void> => {
 		if (!fetchSupported) return;
 		flashToast("Fetching…");
-		try {
-			const result = await fetchTasks(ctx);
-			flashToast(
-				result.refsUpdated === 0
-					? `Up to date · ${result.durationMs}ms`
-					: `Fetched ${result.refsUpdated} ref${result.refsUpdated === 1 ? "" : "s"} · ${result.durationMs}ms`,
-			);
-		} catch (error) {
-			flashToast((error as Error).message);
+		// Every repo that can fetch, at once; one failing doesn't stop the rest.
+		const started = Date.now();
+		const results = await Promise.allSettled(fetchRepos.map((r) => fetchTasks(r.ctx)));
+		const failed = results.flatMap((r, i) =>
+			r.status === "rejected"
+				? [`${multi ? `${fetchRepos[i]?.name}: ` : ""}${(r.reason as Error).message}`]
+				: [],
+		);
+		if (failed.length > 0) {
+			flashToast(failed.join(" · "));
+			return;
 		}
+		const refs = results.reduce(
+			(n, r) => n + (r.status === "fulfilled" ? r.value.refsUpdated : 0),
+			0,
+		);
+		const ms = Date.now() - started;
+		flashToast(
+			refs === 0 ? `Up to date · ${ms}ms` : `Fetched ${refs} ref${refs === 1 ? "" : "s"} · ${ms}ms`,
+		);
 	};
 
 	const applySidebarFocused = (): void => {
 		if (sidebarFocusedKey === null) return;
 		const row = flatRows.find((r) => rowKey(r.item) === sidebarFocusedKey);
 		if (row) {
-			const next = row.item;
+			// Applying the filter that is already on turns it off again.
+			const next: SidebarItem =
+				rowKey(row.item) === rowKey(filter) ? { kind: "all" } : row.item;
 			setFilter(next);
 			// Land the cursor on the first column that has tasks under the
 			// new filter — blindly picking column 0 left NO visible
@@ -405,7 +522,9 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 					? [ARCHIVED_STATUS]
 					: next.kind === "status"
 						? [next.status]
-						: statuses;
+						: next.kind === "repo"
+							? (repoStatuses[next.repo] ?? statuses)
+							: statuses;
 			const firstCol = nextStatuses.findIndex((st) => matching.some((t) => t.status === st));
 			setColumnIndex(Math.max(0, firstCol));
 			setRowIndex(0);
@@ -478,7 +597,7 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 
 			if (grabbedId !== null) {
 				if (input === " " || key.return) {
-					flashToast(`Dropped ${grabbedId}`);
+					flashToast(`Dropped ${grabbedTask?.id ?? ""}`);
 					setGrabbedId(null);
 					return;
 				}
@@ -487,11 +606,11 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 					return;
 				}
 				if (key.leftArrow || input === "h") {
-					await moveGrabbedTo(Math.max(0, columnIndex - 1));
+					await moveGrabbedTo(grabTarget(-1));
 					return;
 				}
 				if (key.rightArrow || input === "l") {
-					await moveGrabbedTo(Math.min(boardStatuses.length - 1, columnIndex + 1));
+					await moveGrabbedTo(grabTarget(1));
 					return;
 				}
 				return;
@@ -516,12 +635,15 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 				setRowIndex(nextRow);
 				ensureRowVisible(activeStatus, nextRow, activeColumn);
 			} else if (input === " " && selectedTask) {
-				setGrabbedId(selectedTask.id);
+				setGrabbedId(uidOf(selectedTask));
 				flashToast(`Grabbed ${selectedTask.id} — ← → to move, space to drop`);
 			} else if (key.return && selectedTask) {
 				setMode({ kind: "detail", task: selectedTask });
 			} else if (input === "c") {
-				setMode({ kind: "create" });
+				const only = filter.kind === "repo" ? filter.repo : readyRepos[0]?.key;
+				if (!only) flashToast("No repo to create a task in.");
+				else if (readyRepos.length > 1 && filter.kind !== "repo") setMode({ kind: "pickRepo" });
+				else setMode({ kind: "create", repo: only });
 			} else if (input === "m" && selectedTask) {
 				setMode({ kind: "move", task: selectedTask });
 			} else if (input === "a" && selectedTask) {
@@ -537,7 +659,7 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 			} else if (input === "f") {
 				setSidebarPinned((p) => !p);
 				setSidebarPeek(false);
-			} else if (input === "r" && canFetch(ctx)) {
+			} else if (input === "r" && fetchSupported) {
 				void runFetch();
 			} else if (input === "/") {
 				setMode({ kind: "search" });
@@ -549,10 +671,13 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 	);
 
 	const onCreate = async (title: string): Promise<void> => {
+		if (mode.kind !== "create") return;
+		const repo = mode.repo;
 		try {
-			const task = await createTask({ title }, ctx);
+			const task = tagTask(await createTask({ title }, ctxOf({ repo })), repo);
+			setLastCreateRepo(repo);
 			setTasks((prev) => mergeTask(prev, task));
-			flashToast(`Created ${task.id}`);
+			flashToast(`Created ${task.id}${multi ? ` in ${labels[repo] ?? repo}` : ""}`);
 			setMode({ kind: "browse" });
 		} catch (error) {
 			// Create failures can carry recovery instructions (e.g. "origin
@@ -565,12 +690,15 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 	const onMove = async (targetStatus: string): Promise<void> => {
 		if (mode.kind !== "move") return;
 		try {
-			const updated = await moveTask(mode.task.id, targetStatus, ctx);
+			const updated = tagTask(
+				await moveTask(mode.task.id, targetStatus, ctxOf(mode.task)),
+				mode.task.repo,
+			);
 			const next = mergeTask(tasks, updated);
 			setTasks(next);
 			flashToast(`${mode.task.id} → ${targetStatus}`);
 			const group = next.filter((t) => t.status === targetStatus);
-			const nextIdx = group.findIndex((t) => t.id === mode.task.id);
+			const nextIdx = group.findIndex((t) => uidOf(t) === uidOf(mode.task));
 			if (nextIdx >= 0) {
 				const targetColIdx = boardStatuses.indexOf(targetStatus);
 				if (targetColIdx >= 0) setColumnIndex(targetColIdx);
@@ -587,7 +715,10 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 		if (mode.kind !== "assign") return;
 		try {
 			const value = name.trim().length === 0 ? null : name.trim();
-			const updated = await updateTask(mode.task.id, { assignee: value }, ctx);
+			const updated = tagTask(
+				await updateTask(mode.task.id, { assignee: value }, ctxOf(mode.task)),
+				mode.task.repo,
+			);
 			setTasks((prev) => mergeTask(prev, updated));
 			flashToast(`${mode.task.id} ${value ? `→ @${value}` : "unassigned"}`);
 		} catch (error) {
@@ -596,7 +727,11 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 		setMode({ kind: "browse" });
 	};
 
-	const moveOptions = useMemo(() => [...statuses, ARCHIVED_STATUS], [statuses]);
+	// A task can only move to the statuses its own repo has.
+	const moveOptionsFor = (task: BoardTask): string[] => [
+		...(repoStatuses[task.repo] ?? statuses),
+		ARCHIVED_STATUS,
+	];
 
 	const sidebarWidth = sidebarVisible ? SIDEBAR_WIDTH : 0;
 	const boardAreaWidth = Math.max(30, termCols - sidebarWidth);
@@ -614,16 +749,19 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 	// Archive view reuses this width (one column, same size as a regular lane).
 	// Other views (all / status / tag) stretch columns to fill the board area evenly.
 	const normalColCount = Math.max(1, statuses.length);
-	const normalColWidth = Math.max(24, Math.floor(boardAreaWidth / normalColCount));
+	// 24 is a comfortable minimum, but only while the columns still fit:
+	// a multi-repo board can have more statuses than the terminal has room
+	// for at that width, and overflowing would crush the last column.
+	const normalColWidth = Math.max(10, Math.floor(boardAreaWidth / normalColCount));
 	const isArchive = filter.kind === "archived";
 	const stretchedColCount = Math.max(1, boardStatuses.length);
-	const stretchedColWidth = Math.max(24, Math.floor(boardAreaWidth / stretchedColCount));
+	const stretchedColWidth = Math.max(10, Math.floor(boardAreaWidth / stretchedColCount));
 
 	// Each column body has (boardHeight - 2) usable rows after title + bottom border.
 	const columnBodyLines = Math.max(1, boardHeight - 2);
 
 	const columnLayout = useCallback(
-		(status: string, all: Task[]) => {
+		(status: string, all: BoardTask[]) => {
 			const total = all.length;
 			const needsScroll = total > columnBodyLines;
 			// Reserve 1 row top + 1 row bottom for scroll indicators when needed.
@@ -645,7 +783,7 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 	);
 
 	const ensureRowVisible = useCallback(
-		(status: string, nextRow: number, all: Task[]): void => {
+		(status: string, nextRow: number, all: BoardTask[]): void => {
 			const total = all.length;
 			const needsScroll = total > columnBodyLines;
 			const visibleCount = needsScroll ? Math.max(1, columnBodyLines - 2) : columnBodyLines;
@@ -693,6 +831,8 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 						focused={isFocusedCol}
 						selectedRelativeIndex={selectedRelativeIndex}
 						grabbedId={grabbedId}
+						repoTags={repoTags}
+						dimmed={grabbedStatuses !== null && !grabbedStatuses.includes(s)}
 						width={w}
 						height={boardHeight}
 					/>
@@ -702,16 +842,35 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 	);
 
 	const renderOverlay = (): React.JSX.Element | null => {
+		if (mode.kind === "pickRepo") {
+			const options = readyRepos.map((r) => labels[r.key] ?? r.name);
+			return (
+				<SelectPrompt
+					label="New task in repo…"
+					options={options}
+					initialIndex={Math.max(
+						0,
+						readyRepos.findIndex((r) => r.key === lastCreateRepo),
+					)}
+					onSubmit={(label) => {
+						const repo = readyRepos[options.indexOf(label)];
+						setMode(repo ? { kind: "create", repo: repo.key } : { kind: "browse" });
+					}}
+					onCancel={() => setMode({ kind: "browse" })}
+				/>
+			);
+		}
 		if (mode.kind === "create") {
 			return (
 				<TextPrompt
-					label="New task title"
+					label={multi ? `New task title (${labels[mode.repo] ?? mode.repo})` : "New task title"}
 					onSubmit={onCreate}
 					onCancel={() => setMode({ kind: "browse" })}
 				/>
 			);
 		}
 		if (mode.kind === "move") {
+			const moveOptions = moveOptionsFor(mode.task);
 			return (
 				<SelectPrompt
 					label={`Move ${mode.task.id} to…`}
@@ -801,7 +960,16 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 	];
 	const footerHints: Hint[] =
 		focus === "sidebar" ? sidebarHints : grabbedId ? grabHints : browseHints;
-	const footerPrefix = focus === "board" && grabbedId ? `moving ${grabbedId} · ` : null;
+	const footerPrefix =
+		focus === "board" && grabbedTask ? `moving ${grabbedTask.id} · ` : null;
+	const notReady = repos.filter((r) => !r.ctx);
+	const headerNote = multi
+		? `${repos.length} repos${
+				notReady.length > 0
+					? ` · not shown: ${notReady.map((r) => `${r.name} (${r.reason ?? "unavailable"})`).join(", ")}`
+					: ""
+			}`
+		: (readyRepos[0]?.ctx.tasksDir ?? "");
 
 	return (
 		<Box flexDirection="column" width={termCols}>
@@ -809,7 +977,7 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 				<Text bold color={theme.accent}>
 					Ordna
 				</Text>
-				<Text color={theme.textMuted}>{`  ${ctx.tasksDir}`}</Text>
+				<Text color={theme.textMuted} wrap="truncate-end">{`  ${headerNote}`}</Text>
 				<Box flexGrow={1} />
 				{toast ? <Text color={theme.accent2}>{toast}</Text> : null}
 			</Box>
@@ -851,7 +1019,7 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 						>
 							<TaskEditor
 								task={mode.task}
-								ctx={ctx}
+								ctx={ctxOf(mode.task)}
 								onClose={() => {
 									if (mode.kind !== "edit") return;
 									if (mode.returnTo === "detail") {
@@ -860,7 +1028,8 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 										setMode({ kind: "browse" });
 									}
 								}}
-								onSaved={(updated) => {
+								onSaved={(saved) => {
+									const updated = tagTask(saved, mode.task.repo);
 									setTasks((prev) => mergeTask(prev, updated));
 									flashToast(`Saved ${updated.id}`);
 									if (mode.kind !== "edit") return;
@@ -883,8 +1052,9 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 						>
 							<TaskDetail
 								task={mode.task}
+								repo={repoTags?.[mode.task.repo]}
 								initialAttachmentId={mode.focusAttId}
-								canAttach={attachSupported}
+								canAttach={canAttach(ctxOf(mode.task))}
 								onClose={() => setMode({ kind: "browse" })}
 								onEdit={() => {
 									if (mode.kind !== "detail") return;
@@ -924,7 +1094,7 @@ export function App({ agentHook: agentHookProp }: AppProps = {}): React.JSX.Elem
 							justifyContent="center"
 						>
 							<FileViewer
-								ctx={ctx}
+								ctx={ctxOf(mode.task)}
 								task={mode.task}
 								att={mode.att}
 								onClose={() => {

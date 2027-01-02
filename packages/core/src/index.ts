@@ -74,3 +74,4 @@ export {
 	readEnvStorageMode,
 	writeStorageConfig,
 } from "./storage/auto-detect.js";
+export { mergeStatuses, openContextWithoutTrace, repoKeys } from "./multi.js";
