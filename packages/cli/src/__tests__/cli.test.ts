@@ -31,6 +31,15 @@ describe("ordna CLI", () => {
 		cwd = mkdtempSync(join(tmpdir(), "ordna-cli-"));
 	});
 
+	it("--version prints the package.json version, not a hardcoded string", () => {
+		const pkg = JSON.parse(
+			readFileSync(resolve(__dirname, "../../package.json"), "utf8"),
+		) as { version: string };
+		const r = run(tmpdir(), ["--version"]);
+		expect(r.code).toBe(0);
+		expect(r.stdout.trim()).toBe(pkg.version);
+	});
+
 	it("init creates config and tasks dir", () => {
 		const r = run(cwd, ["init"]);
 		expect(r.code).toBe(0);

@@ -76,7 +76,4 @@ ordna web --no-open    # Ctrl-C after confirming it serves
 
 ## Known quirks
 
-- `ordna --version` currently prints `0.0.0` — the version string is
-  hardcoded in `buildProgram()` (`packages/cli/src/cli.ts`) rather than
-  read from `package.json`. Fix it during a release if it bothers you.
 - There is no CI publish pipeline — this whole flow is local and manual.

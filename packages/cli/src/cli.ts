@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import type { Priority } from "@frehilm/ordna-core";
 import { Command } from "commander";
 import { runAssign } from "./commands/assign.js";
@@ -11,13 +12,29 @@ import { runShow } from "./commands/show.js";
 import { runSkillInstall } from "./commands/skill.js";
 import { runWebCommand } from "./commands/web.js";
 
+/**
+ * The CLI's own version, read from package.json at runtime. From the
+ * compiled `dist/cli.js` (and from `src/cli.ts` under tsx) the manifest
+ * sits one level up, so `../package.json` works in both. Falls back to
+ * "unknown" rather than crashing `--version` on a mangled install.
+ */
+function cliVersion(): string {
+	try {
+		const raw = readFileSync(new URL("../package.json", import.meta.url), "utf8");
+		const pkg = JSON.parse(raw) as { version?: string };
+		return pkg.version ?? "unknown";
+	} catch {
+		return "unknown";
+	}
+}
+
 export function buildProgram(): Command {
 	const program = new Command();
 
 	program
 		.name("ordna")
 		.description("Git-native project management. Tasks as markdown.")
-		.version("0.0.0");
+		.version(cliVersion());
 
 	program
 		.command("init")
